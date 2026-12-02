@@ -173,11 +173,18 @@ TASK_LOCATIONS_COUNT: t.Final = 10
 
 
 def task_state(task: Task) -> str:
-    """Return the state of a task for the page of its user, e.g. "finished, error: no data, archived"."""
+    """Return the state of a task for the page of its user, e.g. "finished, error: no data, archived".
+
+    The start time does not tell if a task runs. A task keeps the start time of its last attempt
+    while it waits for a new attempt; see taskrunner.main.record_attempt_end. The marker
+    Task.attempt_open tells if an attempt has a slot of the task runner.
+    """
     if task.finishtimestamp:
         state = "finished"
-    elif task.starttimestamp:
+    elif task.attempt_open:
         state = "running"
+    elif task.attempt_count:
+        state = f"queued, attempts: {task.attempt_count}"
     else:
         state = "queued"
     if task.error_msg:
@@ -193,8 +200,10 @@ def task_state(task: Task) -> str:
 class GroupUserAdmin(UserAdmin):
     action_form = GroupActionForm
     actions = ["add_to_group"]
-    # the page of a user shows the values of these functions, and has no form field for them
+    # The page of a user shows the values of these functions, and has no form field for them.
+    # The read-only fields of the stock class stay read-only.
     readonly_fields = (
+        *UserAdmin.readonly_fields,
         "email_confirmation",
         "usage_runtime",
         "usage_decayed",

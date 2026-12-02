@@ -1561,7 +1561,10 @@ class AdminUserTasksTests(TestCase):
             for _ in range(9)
         ]
         archived = Task.objects.create(user=self.user, ra=10.0, dec=20.0, finishtimestamp=now, is_archived=True)
-        running = Task.objects.create(user=self.user, ra=10.0, dec=20.0, starttimestamp=now)
+        # the task runner writes the start time, the count, and the marker at the start of an attempt
+        running = Task.objects.create(
+            user=self.user, ra=10.0, dec=20.0, starttimestamp=now, attempt_count=1, attempt_open=True
+        )
         waiting = FairShareQueueTests.add_queued(self.user, 2)
         FairShareQueueTests.add_queued(self.other, 3)
         FairShareQueueTests.add_usage(self.user, hours=2.5)
@@ -1596,6 +1599,25 @@ class AdminUserTasksTests(TestCase):
         assert formats.localize(timezone.localtime(submitted)) in page
         assert "<td>Solar System object image stack</td><td>MPC[Ceres]</td><td>API</td>" in page
         assert "<td>finished, error: No data</td>" in page
+
+    def test_a_task_that_waits_for_a_new_attempt_is_not_a_task_that_runs(self) -> None:
+        # The end of an attempt that did not finish the task removes the marker of the attempt.
+        # The start time of that attempt stays; see taskrunner.main.record_attempt_end.
+        now = timezone.now()
+        Task.objects.create(
+            user=self.user,
+            ra=10.0,
+            dec=20.0,
+            starttimestamp=now - dt.timedelta(hours=1),
+            attempt_count=2,
+            attempt_open=False,
+            retry_after=now + dt.timedelta(hours=1),
+        )
+
+        page = self.page()
+
+        assert "<td>queued, attempts: 2</td>" in page
+        assert "<td>running</td>" not in page
 
     def test_the_text_of_a_task_is_not_markup_on_the_page(self) -> None:
         # the name of the target comes from the user, and the error message can contain it
