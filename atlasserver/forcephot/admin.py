@@ -37,8 +37,8 @@ from django.utils.html import format_html
 from django.utils.html import format_html_join
 
 import atlasserver.forcephot.models
+from atlasserver.forcephot.misc import country_code_to_name
 from atlasserver.forcephot.misc import country_region_to_name
-from atlasserver.forcephot.models import PendingEmailVerification
 from atlasserver.forcephot.models import Task
 from atlasserver.forcephot.models import UsageDay
 from atlasserver.forcephot.queue import HIGH_PRIORITY_GROUP
@@ -48,6 +48,7 @@ from atlasserver.forcephot.queue import usage_records
 from atlasserver.forcephot.queue import USAGE_RETENTION_DAYS
 from atlasserver.forcephot.queue import usage_weight
 from atlasserver.forcephot.queue import utcnow
+from atlasserver.taskrunner import status as runnerstatus
 
 if t.TYPE_CHECKING:
     from django.http import HttpRequest
@@ -172,27 +173,49 @@ LAST_TASKS_COUNT: t.Final = 10
 TASK_LOCATIONS_COUNT: t.Final = 10
 
 
-def task_state(task: Task) -> str:
+def task_state(task: Task, *, runner_stale: bool) -> str:
     """Return the state of a task for the page of its user, e.g. "finished, error: no data, archived".
 
-    The start time does not tell if a task runs. A task keeps the start time of its last attempt
-    while it waits for a new attempt; see taskrunner.main.record_attempt_end. The marker
-    Task.attempt_open tells if an attempt has a slot of the task runner.
+    `runner_stale` tells that the task runner writes no status; see taskrunner.status.runner_is_stale.
+    A task keeps the marker of its attempt (Task.attempt_open) while the task runner does not
+    run. Nothing runs the task in that time; see Task.status.
     """
-    if task.finishtimestamp:
-        state = "finished"
-    elif task.attempt_open:
-        state = "running"
-    elif task.attempt_count:
-        state = f"queued, attempts: {task.attempt_count}"
-    else:
-        state = "queued"
+    state = task.status()
+    if state == "running" and runner_stale:
+        state += " (the task runner is not active)"
+    elif state == "queued" and task.attempt_count:
+        state += f", attempts: {task.attempt_count}"
     if task.error_msg:
         state += f", error: {task.error_msg}"
-    # an archived task is a finished task that its user deleted or that the maintenance archived
+    # an archived task is a finished task that a user deleted or that the maintenance archived
     if task.is_archived:
         state += ", archived"
     return state
+
+
+# The style sheet of the admin hides the part of a read-only field that is wider than its row.
+# A table is as wide as its longest word. Two styles keep each column of a table on the page.
+#
+# The style of a table cell that shows text from outside of the server. Such text can be one
+# long word, and the browser divides that word into lines.
+LONG_TEXT_STYLE: t.Final = "overflow-wrap: anywhere"
+# The styles of the two boxes around a table, for a screen that is narrower than the table. The
+# inner box gives the table a horizontal scroll bar. The field is as wide as its contents, and
+# the grid column of the outer box has a minimum width of zero. Thus the field gets the width of
+# its row, and not the width of the table.
+TABLE_GRID_STYLE: t.Final = "display: grid; grid-template-columns: minmax(0, 1fr)"
+TABLE_SCROLL_STYLE: t.Final = "overflow-x: auto"
+
+
+def readonly_table(headers: t.Sequence[str], rows: t.Any) -> str:
+    """Return a table for a read-only field of the admin. `rows` is the markup of the rows."""
+    return format_html(
+        '<div style="{}"><div style="{}"><table><thead><tr>{}</tr></thead><tbody>{}</tbody></table></div></div>',
+        TABLE_GRID_STYLE,
+        TABLE_SCROLL_STYLE,
+        format_html_join("", '<th scope="col">{}</th>', ((header,) for header in headers)),
+        rows,
+    )
 
 
 # pyrefly: ignore [implicit-any-type-argument]
@@ -204,7 +227,7 @@ class GroupUserAdmin(UserAdmin):
     # The read-only fields of the stock class stay read-only.
     readonly_fields = (
         *UserAdmin.readonly_fields,
-        "email_confirmation",
+        "email_verification",
         "usage_runtime",
         "usage_decayed",
         "queued_tasks",
@@ -241,7 +264,7 @@ class GroupUserAdmin(UserAdmin):
             )
         return (
             *fieldsets,
-            ("Account state", {"fields": ["email_confirmation"]}),
+            ("Account state", {"fields": ["email_verification"]}),
             ("Usage", {"fields": ["usage_runtime", "usage_decayed"]}),
             ("Tasks", tasks),
         )
@@ -296,22 +319,27 @@ class GroupUserAdmin(UserAdmin):
     def queued_tasks(self, user: t.Any) -> int:
         return user.queued_tasks_count
 
-    # An account is inactive for one of two causes: the user did not confirm the email address of
+    # An account is inactive for one of two causes. The user did not verify the email address of
     # the registration, or an administrator made the account inactive. The "Active" box of the
     # page does not tell the cause. The rule is that of views.awaiting_verification.
-    @admin.display(description="Email confirmation")
-    def email_confirmation(self, user: t.Any) -> str:
-        pending = None if user.is_active else PendingEmailVerification.objects.filter(user=user).first()
-        if pending is not None:
-            # a new confirmation email gives a new date to the row
-            sent = formats.localize(timezone.localtime(pending.created))
+    @admin.display(description="Email verification")
+    def email_verification(self, user: t.Any) -> str:
+        # The two values come from the database and not from `user`. After a POST with an error,
+        # `user` has the values of the form, and the database does not have them.
+        active, linkdate = (
+            User.objects.filter(pk=user.pk).values_list("is_active", "pending_verification__created").get()
+        )
+        if not active and linkdate is not None:
+            # The row has the date of the last verification link. The server writes the date
+            # before it sends the email, and the send can fail; see views.resend_verification.
+            made = formats.localize(timezone.localtime(linkdate))
             return (
-                "The account waits for the confirmation of its email address. "
-                f"The date of the last confirmation email is {sent}."
+                "The account waits for the verification of its email address. "
+                f"On {made}, the server made the last verification link."
             )
-        if user.is_active:
-            return "The account does not wait for the confirmation of its email address."
-        return "The account is inactive, and it does not wait for the confirmation of its email address."
+        if active:
+            return "The account does not wait for the verification of its email address."
+        return "The account is inactive, and it does not wait for the verification of its email address."
 
     # the total includes the archived tasks, which the list of the tasks shows also
     @admin.display(description="Tasks in the database")
@@ -323,8 +351,10 @@ class GroupUserAdmin(UserAdmin):
             user.pk,
         )
 
-    # The server gets the location of a task from the address of the request at the submission;
-    # see views.py. Many accounts with one location can be the accounts of one person.
+    # The location of a task is the location of the address of its request; see
+    # views.client_location_fields. An image request with no location of its own has the location
+    # of its parent task; see Task.new_imagerequest. Many accounts with one location can be the
+    # accounts of one person.
     @admin.display(description="Locations of the tasks")
     def task_locations(self, user: t.Any) -> str:
         groups = (
@@ -332,11 +362,12 @@ class GroupUserAdmin(UserAdmin):
             .values_list("country_code", "region")
             .annotate(tasks=Count("pk"), last=Max("timestamp"))
         )
-        # Two groups can have one name: a task with no country code and a task with the code "XX"
-        # are tasks with an unknown location.
+        # Two groups can have one name. Each country code that has no name is an unknown location.
+        # Such a code is no code, the code "XX", or a code that pycountry does not know, e.g. "XK".
         locations: dict[str, tuple[int, dt.datetime]] = {}
         for country_code, region, tasks, last in groups:
-            name = country_region_to_name(country_code, region) if country_code not in {None, "", "XX"} else "Unknown"
+            known = country_code_to_name(country_code) != "Unknown"
+            name = country_region_to_name(country_code, region) if known else "Unknown"
             tasks_before, last_before = locations.get(name, (0, last))
             locations[name] = (tasks_before + tasks, max(last_before, last))
         if not locations:
@@ -356,43 +387,45 @@ class GroupUserAdmin(UserAdmin):
                     formats.localize(timezone.localtime(lastother)),
                 )
             )
-        return format_html(
-            "<table><thead><tr><th>Location</th><th>Tasks</th><th>Last task</th></tr></thead><tbody>{}</tbody></table>",
+        return readonly_table(
+            ("Location", "Tasks", "Last task"),
             format_html_join("", "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", rows),
         )
 
     @admin.display(description=f"Last {LAST_TASKS_COUNT} tasks")
     def last_tasks(self, user: t.Any) -> str:
         # The order is the order of the ids, which is the order of the submission. The index of
-        # the foreign key to the user gives the rows in this order, and the database thus reads
-        # only the rows that the page shows.
+        # the foreign key to the user gives the rows in this order. Thus the database reads only
+        # the rows that the page shows.
         tasks = list(Task.objects.filter(user=user).order_by("-pk")[:LAST_TASKS_COUNT])
         if not tasks:
             return "The user has no task in the database."
+
+        # one read of the status file, and only for a page that shows a task with an open attempt
+        runner_stale = any(task.status() == "running" for task in tasks) and runnerstatus.runner_is_stale()
 
         # format_html_join escapes each value: the name of the target and the error message are
         # text from outside of the server
         rows = format_html_join(
             "",
-            '<tr><td><a href="{}">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>',
+            '<tr><td><a href="{}">{}</a></td><td>{}</td><td>{}</td><td style="{}">{}</td><td>{}</td>'
+            '<td style="{}">{}</td></tr>',
             (
                 (
                     reverse("admin:forcephot_task_change", args=[task.pk]),
                     task.pk,
                     formats.localize(timezone.localtime(task.timestamp)),
                     task.get_request_type_display(),
+                    LONG_TEXT_STYLE,
                     task.describe_target(),
                     "API" if task.from_api else "Website",
-                    task_state(task),
+                    LONG_TEXT_STYLE,
+                    task_state(task, runner_stale=runner_stale),
                 )
                 for task in tasks
             ),
         )
-        return format_html(
-            "<table><thead><tr><th>Task</th><th>Submitted</th><th>Type</th><th>Target</th><th>Source</th>"
-            "<th>State</th></tr></thead><tbody>{}</tbody></table>",
-            rows,
-        )
+        return readonly_table(("Task", "Submitted", "Type", "Target", "Source", "State"), rows)
 
     # A group gives its permissions to its members, so the action needs the permission to change
     # users. A staff member who can only view the users does not get the action.

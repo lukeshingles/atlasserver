@@ -64,6 +64,7 @@ from rest_framework.authtoken.models import Token
 from rest_framework.serializers import ValidationError
 
 from atlasserver import atlastaskrunner
+from atlasserver.forcephot import admin as forcephotadmin
 from atlasserver.forcephot import locks
 from atlasserver.forcephot import misc
 from atlasserver.forcephot import netaddr
@@ -73,6 +74,7 @@ from atlasserver.forcephot import verification
 from atlasserver.forcephot import views
 from atlasserver.forcephot import webhooks
 from atlasserver.forcephot.admin import LAST_TASKS_COUNT
+from atlasserver.forcephot.admin import LONG_TEXT_STYLE
 from atlasserver.forcephot.admin import TASK_LOCATIONS_COUNT
 from atlasserver.forcephot.context_processors import queued_task_count
 from atlasserver.forcephot.misc import splitradeclist
@@ -1520,8 +1522,8 @@ class UsageAdminTests(TestCase):
         assert self.names("queued_tasks", descending=False)[-2:] == ["zz-old", "mm-middle"]
 
     def test_a_click_on_the_date_joined_header_sorts_the_list_by_the_date_of_the_registration(self) -> None:
-        # the users of setUp have almost the same date, and the order of the dates here is not
-        # the order of the usernames and not the order of the ids
+        # The users of setUp have almost the same date. The order of the dates here is not the
+        # order of the usernames and not the order of the ids.
         now = timezone.now()
         for name, days_ago in (("mm-middle", 300), ("root", 200), ("zz-old", 100), ("aa-heavy", 1)):
             User.objects.filter(username=name).update(date_joined=now - dt.timedelta(days=days_ago))
@@ -1554,8 +1556,24 @@ class AdminUserTasksTests(TestCase):
             int(taskid) for taskid in re.findall(rf'<td><a href="{re.escape(prefix)}(\d+)/change/">\1</a></td>', page)
         ]
 
+    @staticmethod
+    def long_text_cell(text: str) -> str:
+        """Return a cell of the table of the tasks that shows text from outside of the server."""
+        return f'<td style="{LONG_TEXT_STYLE}">{text}</td>'
+
+    def page_at(self, now: dt.datetime) -> str:
+        """Return the page for a request at this time, with a task runner that writes its status."""
+        with (
+            mock.patch.object(forcephotadmin, "utcnow", return_value=now),
+            mock.patch.object(taskqueue, "utcnow", return_value=now),
+            mock.patch.object(runnerstatus, "runner_is_stale", return_value=False),
+        ):
+            return self.page()
+
     def test_the_page_shows_the_totals_and_the_last_tasks_from_the_newest(self) -> None:
-        now = timezone.now()
+        # 12:00 UTC of today. The usage records and the page use this time, and thus the result
+        # is the same when the test runs at midnight.
+        now = dt.datetime.combine(timezone.now().astimezone(dt.UTC).date(), dt.time(12), tzinfo=dt.UTC)
         finished = [
             Task.objects.create(user=self.user, ra=10.0, dec=20.0, starttimestamp=now, finishtimestamp=now)
             for _ in range(9)
@@ -1567,20 +1585,40 @@ class AdminUserTasksTests(TestCase):
         )
         waiting = FairShareQueueTests.add_queued(self.user, 2)
         FairShareQueueTests.add_queued(self.other, 3)
-        FairShareQueueTests.add_usage(self.user, hours=2.5)
+        taskqueue.charge_usage(self.user.pk, 2.5 * 3600, when=now)
+        # run time of two half-lives ago is not in the run time field, and it counts a quarter
+        old = now - dt.timedelta(days=2 * taskqueue.USAGE_HALF_LIFE_DAYS)
+        taskqueue.charge_usage(self.user.pk, 4 * 3600, when=old)
 
-        page = self.page()
+        page = self.page_at(now)
 
-        assert page.count('<div class="readonly">2.5 h</div>') == 2, "run time and usage"
+        assert re.search(r"Run time \(\d+ days\):</label>\s*<div class=\"readonly\">2.5 h</div>", page), "run time"
+        assert re.search(r"Usage in the queue:</label>\s*<div class=\"readonly\">3.5 h</div>", page), "usage"
         # the tasks that wait or run, and then all the tasks of the user
         assert re.search(r"Queued tasks:</label>\s*<div class=\"readonly\">3</div>", page), "queued tasks"
         assert re.search(r"Tasks in the database:</label>\s*<div class=\"readonly\">13 \(<a ", page), "total"
         assert f"Last {LAST_TASKS_COUNT} tasks" in page
         expected = [task.pk for task in (*finished, archived, running, *waiting)][::-1][:LAST_TASKS_COUNT]
         assert self.task_ids(page) == expected, self.task_ids(page)
-        assert "<td>finished, archived</td>" in page
-        assert "<td>running</td>" in page
-        assert "<td>queued</td>" in page
+        assert self.long_text_cell("finished, archived") in page
+        assert self.long_text_cell("running") in page
+        assert self.long_text_cell("queued") in page
+
+    def test_a_task_with_an_open_attempt_does_not_run_while_the_task_runner_is_stopped(self) -> None:
+        # A stop of the task runner leaves the marker of the attempt on the task in its slot. The
+        # next task runner removes the marker; see taskrunner.main.open_attempts.
+        Task.objects.create(
+            user=self.user, ra=10.0, dec=20.0, starttimestamp=timezone.now(), attempt_count=1, attempt_open=True
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(runnerstatus, "STATUS_PATH", Path(tmpdir, "nothing.json")),
+        ):
+            page = self.page()
+
+        assert self.long_text_cell("running (the task runner is not active)") in page
+        assert self.long_text_cell("running") not in page
 
     def test_the_list_shows_the_data_of_each_task(self) -> None:
         submitted = dt.datetime(2026, 3, 4, 5, 6, 7, tzinfo=dt.UTC)
@@ -1590,21 +1628,26 @@ class AdminUserTasksTests(TestCase):
             timestamp=submitted,
             from_api=True,
             request_type=Task.RequestType.IMGSTACK,
-            finishtimestamp=submitted,
+            finishtimestamp=submitted + dt.timedelta(days=1),
             error_msg="No data",
         )
 
         page = self.page()
 
-        assert formats.localize(timezone.localtime(submitted)) in page
-        assert "<td>Solar System object image stack</td><td>MPC[Ceres]</td><td>API</td>" in page
-        assert "<td>finished, error: No data</td>" in page
+        # The table of the locations shows the same time for the last task of a location. Thus
+        # the time is here with the cells that are before and after it in the row of the task.
+        assert (
+            "</a></td><td>4 Mar 2026, 5:06 a.m.</td><td>Solar System object image stack</td>"
+            + self.long_text_cell("MPC[Ceres]")
+            + "<td>API</td>"
+            + self.long_text_cell("finished, error: No data")
+        ) in page
 
     def test_a_task_that_waits_for_a_new_attempt_is_not_a_task_that_runs(self) -> None:
         # The end of an attempt that did not finish the task removes the marker of the attempt.
         # The start time of that attempt stays; see taskrunner.main.record_attempt_end.
         now = timezone.now()
-        Task.objects.create(
+        task = Task.objects.create(
             user=self.user,
             ra=10.0,
             dec=20.0,
@@ -1616,8 +1659,11 @@ class AdminUserTasksTests(TestCase):
 
         page = self.page()
 
-        assert "<td>queued, attempts: 2</td>" in page
-        assert "<td>running</td>" not in page
+        assert self.long_text_cell("queued, attempts: 2") in page
+        assert ">running" not in page
+        # the list of the tasks and the page of the task show this text
+        assert " queued " in str(task), str(task)
+        assert " running " not in str(task), str(task)
 
     def test_the_text_of_a_task_is_not_markup_on_the_page(self) -> None:
         # the name of the target comes from the user, and the error message can contain it
@@ -1648,6 +1694,9 @@ class AdminUserTasksTests(TestCase):
 
     def test_the_number_of_the_queries_does_not_increase_with_the_number_of_the_tasks(self) -> None:
         FairShareQueueTests.add_queued(self.user, 1)
+        # The first page of a process makes one more query: Django reads the content type of the
+        # user model and keeps it for the process. This page is thus not in a count.
+        self.page()
         with CaptureQueriesContext(connection) as one_task:
             self.page()
 
@@ -1690,8 +1739,10 @@ class AdminUserTasksTests(TestCase):
         tasks(1, "US", "HI", old)
         tasks(2, "US", "HI", new)
         tasks(2, "GB", "NIR", old)
-        # the two forms of an unknown location are one location
-        tasks(2, None, None, old)
+        # The forms of an unknown location are one location. GeoIP gives the code "XK" to an
+        # address in Kosovo, and pycountry does not know that code.
+        tasks(1, None, None, old)
+        tasks(1, "XK", None, old)
         tasks(2, "XX", None, new)
         # a task of a different user is not in the list
         Task.objects.create(user=self.other, ra=1.0, dec=2.0, country_code="FR", region=None)
@@ -1721,18 +1772,18 @@ class AdminUserTasksTests(TestCase):
         assert rows[-1] == ("Other locations (3)", "3"), rows
 
     def test_the_page_tells_why_an_account_is_inactive(self) -> None:
-        active = "The account does not wait for the confirmation of its email address."
-        waits = "The account waits for the confirmation of its email address."
-        other_cause = "The account is inactive, and it does not wait for the confirmation of its email address."
+        active = "The account does not wait for the verification of its email address."
+        waits = "The account waits for the verification of its email address."
+        other_cause = "The account is inactive, and it does not wait for the verification of its email address."
         assert active in self.page()
 
-        # a registration: the account is inactive, and the row has the date of the last email
-        sent = dt.datetime(2026, 5, 6, 7, 8, 9, tzinfo=dt.UTC)
+        # a registration: the account is inactive, and the row has the date of the last verification link
         User.objects.filter(pk=self.user.pk).update(is_active=False)
-        PendingEmailVerification.objects.create(user=self.user, created=sent)
+        PendingEmailVerification.objects.create(user=self.user, created=dt.datetime(2026, 5, 6, 7, 8, 9, tzinfo=dt.UTC))
         page = self.page()
-        assert waits in page
-        assert f"The date of the last confirmation email is {formats.localize(timezone.localtime(sent))}." in page
+        # The text of the date ends with a full stop ("a.m."). The date is thus not at the end
+        # of a sentence.
+        assert f"{waits} On 6 May 2026, 7:08 a.m., the server made the last verification link." in page
 
         # an administrator made the account inactive
         PendingEmailVerification.objects.filter(user=self.user).delete()
@@ -1747,8 +1798,32 @@ class AdminUserTasksTests(TestCase):
         assert active in page
         assert waits not in page
 
+    def test_a_form_with_an_error_shows_the_account_state_of_the_database(self) -> None:
+        # After a POST with an error, the object of the page has the "Active" value of the form.
+        waits = "The account waits for the verification of its email address."
+        User.objects.filter(pk=self.user.pk).update(is_active=False)
+        PendingEmailVerification.objects.create(user=self.user)
+        joined = timezone.localtime(self.user.date_joined)
+
+        response = self.client.post(
+            self.url,
+            {
+                "username": "observer",
+                "email": "not an address",
+                "is_active": "on",
+                "date_joined_0": f"{joined:%Y-%m-%d}",
+                "date_joined_1": f"{joined:%H:%M:%S}",
+            },
+        )
+
+        assert response.status_code == 200, response.status_code
+        page = response.content.decode()
+        assert "Enter a valid email address." in page
+        assert not User.objects.get(pk=self.user.pk).is_active
+        assert waits in page
+
     def test_the_form_of_the_page_saves_a_change_of_the_user(self) -> None:
-        # the new sections have no form field, and the form must not need a value for them
+        # the sections of GroupUserAdmin show only read-only fields, and the form needs no value for them
         FairShareQueueTests.add_queued(self.user, 1)
         joined = timezone.localtime(self.user.date_joined)
 
