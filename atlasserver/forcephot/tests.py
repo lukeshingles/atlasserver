@@ -29,6 +29,7 @@ from unittest import mock
 from unittest import skipUnless
 
 import psutil
+import pycountry
 from django.apps import apps as django_apps
 from django.conf import settings
 from django.contrib import admin
@@ -57,6 +58,7 @@ from django.test import TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve
 from django.urls import reverse
+from django.utils import formats
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.serializers import ValidationError
@@ -70,6 +72,8 @@ from atlasserver.forcephot import throttles
 from atlasserver.forcephot import verification
 from atlasserver.forcephot import views
 from atlasserver.forcephot import webhooks
+from atlasserver.forcephot.admin import LAST_TASKS_COUNT
+from atlasserver.forcephot.admin import TASK_LOCATIONS_COUNT
 from atlasserver.forcephot.context_processors import queued_task_count
 from atlasserver.forcephot.misc import splitradeclist
 from atlasserver.forcephot.models import PendingEmailVerification
@@ -1514,6 +1518,239 @@ class UsageAdminTests(TestCase):
         assert self.names("usage_decayed", descending=False)[-3:] == ["mm-middle", "zz-old", "aa-heavy"]
         assert self.names("queued_tasks")[:2] == ["mm-middle", "zz-old"]
         assert self.names("queued_tasks", descending=False)[-2:] == ["zz-old", "mm-middle"]
+
+    def test_a_click_on_the_date_joined_header_sorts_the_list_by_the_date_of_the_registration(self) -> None:
+        # the users of setUp have almost the same date, and the order of the dates here is not
+        # the order of the usernames and not the order of the ids
+        now = timezone.now()
+        for name, days_ago in (("mm-middle", 300), ("root", 200), ("zz-old", 100), ("aa-heavy", 1)):
+            User.objects.filter(username=name).update(date_joined=now - dt.timedelta(days=days_ago))
+
+        assert "Date joined" in self.changelist().content.decode()
+        assert self.names("date_joined") == ["aa-heavy", "zz-old", "root", "mm-middle"]
+        assert self.names("date_joined", descending=False) == ["mm-middle", "root", "zz-old", "aa-heavy"]
+
+
+class AdminUserTasksTests(TestCase):
+    """The page of a user in the admin shows the usage, the number of the tasks, and the last tasks of the user."""
+
+    def setUp(self) -> None:
+        self.staff = User.objects.create_superuser(username="root", email="root@example.com", password=None)
+        self.user = User.objects.create_user(username="observer", email="observer@example.com", password=None)
+        self.other = User.objects.create_user(username="other", email="other@example.com", password=None)
+        self.url = reverse("admin:auth_user_change", args=[self.user.pk])
+        self.client.force_login(self.staff)
+
+    def page(self) -> str:
+        response = self.client.get(self.url)
+        assert response.status_code == 200, response.status_code
+        return response.content.decode()
+
+    @staticmethod
+    def task_ids(page: str) -> list[int]:
+        """Return the ids of the tasks in the list of the last tasks, from the top of the list."""
+        prefix = reverse("admin:forcephot_task_changelist")
+        return [
+            int(taskid) for taskid in re.findall(rf'<td><a href="{re.escape(prefix)}(\d+)/change/">\1</a></td>', page)
+        ]
+
+    def test_the_page_shows_the_totals_and_the_last_tasks_from_the_newest(self) -> None:
+        now = timezone.now()
+        finished = [
+            Task.objects.create(user=self.user, ra=10.0, dec=20.0, starttimestamp=now, finishtimestamp=now)
+            for _ in range(9)
+        ]
+        archived = Task.objects.create(user=self.user, ra=10.0, dec=20.0, finishtimestamp=now, is_archived=True)
+        running = Task.objects.create(user=self.user, ra=10.0, dec=20.0, starttimestamp=now)
+        waiting = FairShareQueueTests.add_queued(self.user, 2)
+        FairShareQueueTests.add_queued(self.other, 3)
+        FairShareQueueTests.add_usage(self.user, hours=2.5)
+
+        page = self.page()
+
+        assert page.count('<div class="readonly">2.5 h</div>') == 2, "run time and usage"
+        # the tasks that wait or run, and then all the tasks of the user
+        assert re.search(r"Queued tasks:</label>\s*<div class=\"readonly\">3</div>", page), "queued tasks"
+        assert re.search(r"Tasks in the database:</label>\s*<div class=\"readonly\">13 \(<a ", page), "total"
+        assert f"Last {LAST_TASKS_COUNT} tasks" in page
+        expected = [task.pk for task in (*finished, archived, running, *waiting)][::-1][:LAST_TASKS_COUNT]
+        assert self.task_ids(page) == expected, self.task_ids(page)
+        assert "<td>finished, archived</td>" in page
+        assert "<td>running</td>" in page
+        assert "<td>queued</td>" in page
+
+    def test_the_list_shows_the_data_of_each_task(self) -> None:
+        submitted = dt.datetime(2026, 3, 4, 5, 6, 7, tzinfo=dt.UTC)
+        Task.objects.create(
+            user=self.user,
+            mpc_name="Ceres",
+            timestamp=submitted,
+            from_api=True,
+            request_type=Task.RequestType.IMGSTACK,
+            finishtimestamp=submitted,
+            error_msg="No data",
+        )
+
+        page = self.page()
+
+        assert formats.localize(timezone.localtime(submitted)) in page
+        assert "<td>Solar System object image stack</td><td>MPC[Ceres]</td><td>API</td>" in page
+        assert "<td>finished, error: No data</td>" in page
+
+    def test_the_text_of_a_task_is_not_markup_on_the_page(self) -> None:
+        # the name of the target comes from the user, and the error message can contain it
+        markup = "<script>alert(1)</script>"
+        Task.objects.create(user=self.user, mpc_name=markup, finishtimestamp=timezone.now(), error_msg=markup)
+
+        page = self.page()
+
+        assert markup not in page
+        assert page.count("&lt;script&gt;alert(1)&lt;/script&gt;") == 2
+
+    def test_the_link_of_the_total_shows_the_tasks_of_this_user_only(self) -> None:
+        tasks = FairShareQueueTests.add_queued(self.user, 2)
+        FairShareQueueTests.add_queued(self.other, 1)
+
+        link = re.search(r'<a href="([^"]+)">show the list</a>', self.page())
+        assert link is not None
+        response = self.client.get(link[1].replace("&amp;", "&"))
+
+        assert response.status_code == 200, response.status_code
+        assert {task.pk for task in response.context["cl"].result_list} == {task.pk for task in tasks}
+
+    def test_a_user_with_no_task_has_a_total_of_zero(self) -> None:
+        page = self.page()
+
+        assert re.search(r"Tasks in the database:</label>\s*<div class=\"readonly\">0 \(<a ", page), "total"
+        assert page.count("The user has no task in the database.") == 2, "locations and last tasks"
+
+    def test_the_number_of_the_queries_does_not_increase_with_the_number_of_the_tasks(self) -> None:
+        FairShareQueueTests.add_queued(self.user, 1)
+        with CaptureQueriesContext(connection) as one_task:
+            self.page()
+
+        FairShareQueueTests.add_queued(self.user, LAST_TASKS_COUNT + 2)
+        with CaptureQueriesContext(connection) as many_tasks:
+            page = self.page()
+
+        assert len(self.task_ids(page)) == LAST_TASKS_COUNT
+        assert len(many_tasks) == len(one_task), (len(one_task), len(many_tasks))
+
+    def test_a_staff_member_who_can_only_view_users_does_not_get_the_data_of_the_tasks(self) -> None:
+        FairShareQueueTests.add_queued(self.user, 2)
+        viewer = User.objects.create_user(username="viewer", email="viewer@example.com", password=None, is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(codename="view_user"))
+        self.client.force_login(viewer)
+
+        page = self.page()
+
+        # the list of the users shows these values to this staff member also
+        assert "Usage in the queue" in page
+        assert re.search(r"Queued tasks:</label>\s*<div class=\"readonly\">2</div>", page), "queued tasks"
+        assert "Tasks in the database" not in page
+        assert f"Last {LAST_TASKS_COUNT} tasks" not in page
+        assert "Locations of the tasks" not in page
+        assert "RA Dec" not in page
+
+        viewer.user_permissions.add(Permission.objects.get(codename="view_task"))
+        assert self.task_ids(self.page()), "the permission to view the tasks did not show the tasks"
+
+    def test_the_page_shows_the_locations_of_the_tasks_from_the_most_tasks(self) -> None:
+        old = dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.UTC)
+        new = dt.datetime(2026, 6, 7, 8, 9, 10, tzinfo=dt.UTC)
+
+        def tasks(count: int, country_code: str | None, region: str | None, timestamp: dt.datetime) -> None:
+            for _ in range(count):
+                Task.objects.create(
+                    user=self.user, ra=1.0, dec=2.0, country_code=country_code, region=region, timestamp=timestamp
+                )
+
+        tasks(1, "US", "HI", old)
+        tasks(2, "US", "HI", new)
+        tasks(2, "GB", "NIR", old)
+        # the two forms of an unknown location are one location
+        tasks(2, None, None, old)
+        tasks(2, "XX", None, new)
+        # a task of a different user is not in the list
+        Task.objects.create(user=self.other, ra=1.0, dec=2.0, country_code="FR", region=None)
+
+        page = self.page()
+
+        rows = re.findall(r"<tr><td>([^<]*)</td><td>(\d+)</td><td>([^<]*)</td></tr>", page)
+        when = {date: formats.localize(timezone.localtime(date)) for date in (old, new)}
+        assert rows == [
+            ("Unknown", "4", when[new]),
+            ("Hawaii, United States", "3", when[new]),
+            ("Northern Ireland, United Kingdom", "2", when[old]),
+        ], rows
+
+    def test_the_list_of_the_locations_has_a_maximum_length(self) -> None:
+        codes = [country.alpha_2 for country in list(pycountry.countries)[: TASK_LOCATIONS_COUNT + 3]]
+        for index, code in enumerate(codes):
+            # the first countries have more tasks, and they are thus in the list
+            for _ in range(2 if index < TASK_LOCATIONS_COUNT else 1):
+                Task.objects.create(user=self.user, ra=1.0, dec=2.0, country_code=code)
+
+        page = self.page()
+
+        rows = re.findall(r"<tr><td>([^<]*)</td><td>(\d+)</td><td>[^<]*</td></tr>", page)
+        assert len(rows) == TASK_LOCATIONS_COUNT + 1, rows
+        assert all(tasks == "2" for _name, tasks in rows[:-1]), rows
+        assert rows[-1] == ("Other locations (3)", "3"), rows
+
+    def test_the_page_tells_why_an_account_is_inactive(self) -> None:
+        active = "The account does not wait for the confirmation of its email address."
+        waits = "The account waits for the confirmation of its email address."
+        other_cause = "The account is inactive, and it does not wait for the confirmation of its email address."
+        assert active in self.page()
+
+        # a registration: the account is inactive, and the row has the date of the last email
+        sent = dt.datetime(2026, 5, 6, 7, 8, 9, tzinfo=dt.UTC)
+        User.objects.filter(pk=self.user.pk).update(is_active=False)
+        PendingEmailVerification.objects.create(user=self.user, created=sent)
+        page = self.page()
+        assert waits in page
+        assert f"The date of the last confirmation email is {formats.localize(timezone.localtime(sent))}." in page
+
+        # an administrator made the account inactive
+        PendingEmailVerification.objects.filter(user=self.user).delete()
+        page = self.page()
+        assert other_cause in page
+        assert waits not in page
+
+        # an account that is active does not wait, with or without the row; see views.awaiting_verification
+        User.objects.filter(pk=self.user.pk).update(is_active=True)
+        PendingEmailVerification.objects.create(user=self.user)
+        page = self.page()
+        assert active in page
+        assert waits not in page
+
+    def test_the_form_of_the_page_saves_a_change_of_the_user(self) -> None:
+        # the new sections have no form field, and the form must not need a value for them
+        FairShareQueueTests.add_queued(self.user, 1)
+        joined = timezone.localtime(self.user.date_joined)
+
+        response = self.client.post(
+            self.url,
+            {
+                "username": "observer",
+                "email": "new@example.com",
+                "date_joined_0": f"{joined:%Y-%m-%d}",
+                "date_joined_1": f"{joined:%H:%M:%S}",
+            },
+        )
+
+        assert response.status_code == 302, response.content.decode()
+        self.user.refresh_from_db()
+        assert self.user.email == "new@example.com"
+
+    def test_the_page_that_adds_a_user_has_no_usage_and_no_tasks(self) -> None:
+        response = self.client.get(reverse("admin:auth_user_add"))
+
+        assert response.status_code == 200, response.status_code
+        page = response.content.decode()
+        assert "Usage in the queue" not in page
+        assert "Queued tasks" not in page
 
 
 class ShortTermStatsLoadTests(TestCase):

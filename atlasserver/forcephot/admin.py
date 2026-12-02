@@ -22,6 +22,7 @@ from django.db.models import Count
 from django.db.models import F
 from django.db.models import FloatField
 from django.db.models import IntegerField
+from django.db.models import Max
 from django.db.models import Model
 from django.db.models import OuterRef
 from django.db.models import Subquery
@@ -29,8 +30,15 @@ from django.db.models import Sum
 from django.db.models import Value
 from django.db.models import When
 from django.db.models.functions import Coalesce
+from django.urls import reverse
+from django.utils import formats
+from django.utils import timezone
+from django.utils.html import format_html
+from django.utils.html import format_html_join
 
 import atlasserver.forcephot.models
+from atlasserver.forcephot.misc import country_region_to_name
+from atlasserver.forcephot.models import PendingEmailVerification
 from atlasserver.forcephot.models import Task
 from atlasserver.forcephot.models import UsageDay
 from atlasserver.forcephot.queue import HIGH_PRIORITY_GROUP
@@ -158,18 +166,76 @@ class GroupActionForm(ActionForm):
     group = forms.ModelChoiceField(queryset=Group.objects.all(), required=False, label="Group:")
 
 
+# the number of the tasks in the list of the last tasks on the page of a user
+LAST_TASKS_COUNT: t.Final = 10
+# the maximum number of the locations in the list of the locations on the page of a user
+TASK_LOCATIONS_COUNT: t.Final = 10
+
+
+def task_state(task: Task) -> str:
+    """Return the state of a task for the page of its user, e.g. "finished, error: no data, archived"."""
+    if task.finishtimestamp:
+        state = "finished"
+    elif task.starttimestamp:
+        state = "running"
+    else:
+        state = "queued"
+    if task.error_msg:
+        state += f", error: {task.error_msg}"
+    # an archived task is a finished task that its user deleted or that the maintenance archived
+    if task.is_archived:
+        state += ", archived"
+    return state
+
+
 # pyrefly: ignore [implicit-any-type-argument]
 # see CustomAdmin: UserAdmin has no __class_getitem__ at runtime either
 class GroupUserAdmin(UserAdmin):
     action_form = GroupActionForm
     actions = ["add_to_group"]
+    # the page of a user shows the values of these functions, and has no form field for them
+    readonly_fields = (
+        "email_confirmation",
+        "usage_runtime",
+        "usage_decayed",
+        "queued_tasks",
+        "tasks_total",
+        "task_locations",
+        "last_tasks",
+    )
 
-    # The usage and the queued tasks of each user. The usage sets the place of the tasks of the
-    # user in the queue; see forcephot.queue.calculate_queue_positions. A click on the header of
-    # one of these columns sorts the list by that column.
+    # The date of the registration, the usage, and the queued tasks of each user. The usage sets
+    # the place of the tasks of the user in the queue; see
+    # forcephot.queue.calculate_queue_positions. A click on the header of one of these columns
+    # sorts the list by that column.
     @override
     def get_list_display(self, request: HttpRequest) -> t.Any:
-        return (*super().get_list_display(request), "usage_runtime", "usage_decayed", "queued_tasks")
+        return (*super().get_list_display(request), "date_joined", "usage_runtime", "usage_decayed", "queued_tasks")
+
+    @override
+    def get_fieldsets(self, request: HttpRequest, obj: t.Any = None) -> t.Any:
+        fieldsets = super().get_fieldsets(request, obj)
+        # the page that adds a user has no user, and thus no usage and no task
+        if obj is None:
+            return fieldsets
+        tasks: dict[str, t.Any] = {"fields": ["queued_tasks"]}
+        # The list of the users shows the usage and the number of the queued tasks to each staff
+        # member who can view the users. The targets of the tasks are data of the tasks, and they
+        # need the permission to view the tasks.
+        if admin.site.get_model_admin(Task).has_view_permission(request):
+            tasks["fields"] += ["tasks_total", "task_locations", "last_tasks"]
+            # The total is not the number of the tasks that the user submitted; see
+            # Task.delete and taskrunner.main.do_maintenance.
+            tasks["description"] = (
+                "A user can delete a task that waits or runs, and the maintenance of the task runner deletes "
+                "the old tasks. Thus the tasks in the database are not all the tasks that the user submitted."
+            )
+        return (
+            *fieldsets,
+            ("Account state", {"fields": ["email_confirmation"]}),
+            ("Usage", {"fields": ["usage_runtime", "usage_decayed"]}),
+            ("Tasks", tasks),
+        )
 
     @override
     def get_queryset(self, request: HttpRequest) -> t.Any:
@@ -220,6 +286,104 @@ class GroupUserAdmin(UserAdmin):
     @admin.display(description="Queued tasks", ordering="queued_tasks_count")
     def queued_tasks(self, user: t.Any) -> int:
         return user.queued_tasks_count
+
+    # An account is inactive for one of two causes: the user did not confirm the email address of
+    # the registration, or an administrator made the account inactive. The "Active" box of the
+    # page does not tell the cause. The rule is that of views.awaiting_verification.
+    @admin.display(description="Email confirmation")
+    def email_confirmation(self, user: t.Any) -> str:
+        pending = None if user.is_active else PendingEmailVerification.objects.filter(user=user).first()
+        if pending is not None:
+            # a new confirmation email gives a new date to the row
+            sent = formats.localize(timezone.localtime(pending.created))
+            return (
+                "The account waits for the confirmation of its email address. "
+                f"The date of the last confirmation email is {sent}."
+            )
+        if user.is_active:
+            return "The account does not wait for the confirmation of its email address."
+        return "The account is inactive, and it does not wait for the confirmation of its email address."
+
+    # the total includes the archived tasks, which the list of the tasks shows also
+    @admin.display(description="Tasks in the database")
+    def tasks_total(self, user: t.Any) -> str:
+        return format_html(
+            '{} (<a href="{}?user__id__exact={}">show the list</a>)',
+            Task.objects.filter(user=user).count(),
+            reverse("admin:forcephot_task_changelist"),
+            user.pk,
+        )
+
+    # The server gets the location of a task from the address of the request at the submission;
+    # see views.py. Many accounts with one location can be the accounts of one person.
+    @admin.display(description="Locations of the tasks")
+    def task_locations(self, user: t.Any) -> str:
+        groups = (
+            Task.objects.filter(user=user)
+            .values_list("country_code", "region")
+            .annotate(tasks=Count("pk"), last=Max("timestamp"))
+        )
+        # Two groups can have one name: a task with no country code and a task with the code "XX"
+        # are tasks with an unknown location.
+        locations: dict[str, tuple[int, dt.datetime]] = {}
+        for country_code, region, tasks, last in groups:
+            name = country_region_to_name(country_code, region) if country_code not in {None, "", "XX"} else "Unknown"
+            tasks_before, last_before = locations.get(name, (0, last))
+            locations[name] = (tasks_before + tasks, max(last_before, last))
+        if not locations:
+            return "The user has no task in the database."
+
+        ordered = sorted(locations.items(), key=lambda item: (-item[1][0], item[0]))
+        rows = [
+            (name, tasks, formats.localize(timezone.localtime(last)))
+            for name, (tasks, last) in ordered[:TASK_LOCATIONS_COUNT]
+        ]
+        if others := ordered[TASK_LOCATIONS_COUNT:]:
+            lastother = max(last for _name, (_tasks, last) in others)
+            rows.append(
+                (
+                    f"Other locations ({len(others)})",
+                    sum(tasks for _name, (tasks, _last) in others),
+                    formats.localize(timezone.localtime(lastother)),
+                )
+            )
+        return format_html(
+            "<table><thead><tr><th>Location</th><th>Tasks</th><th>Last task</th></tr></thead><tbody>{}</tbody></table>",
+            format_html_join("", "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", rows),
+        )
+
+    @admin.display(description=f"Last {LAST_TASKS_COUNT} tasks")
+    def last_tasks(self, user: t.Any) -> str:
+        # The order is the order of the ids, which is the order of the submission. The index of
+        # the foreign key to the user gives the rows in this order, and the database thus reads
+        # only the rows that the page shows.
+        tasks = list(Task.objects.filter(user=user).order_by("-pk")[:LAST_TASKS_COUNT])
+        if not tasks:
+            return "The user has no task in the database."
+
+        # format_html_join escapes each value: the name of the target and the error message are
+        # text from outside of the server
+        rows = format_html_join(
+            "",
+            '<tr><td><a href="{}">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>',
+            (
+                (
+                    reverse("admin:forcephot_task_change", args=[task.pk]),
+                    task.pk,
+                    formats.localize(timezone.localtime(task.timestamp)),
+                    task.get_request_type_display(),
+                    task.describe_target(),
+                    "API" if task.from_api else "Website",
+                    task_state(task),
+                )
+                for task in tasks
+            ),
+        )
+        return format_html(
+            "<table><thead><tr><th>Task</th><th>Submitted</th><th>Type</th><th>Target</th><th>Source</th>"
+            "<th>State</th></tr></thead><tbody>{}</tbody></table>",
+            rows,
+        )
 
     # A group gives its permissions to its members, so the action needs the permission to change
     # users. A staff member who can only view the users does not get the action.
