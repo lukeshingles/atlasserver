@@ -54,6 +54,45 @@ if t.TYPE_CHECKING:
     from django.http import HttpRequest
 
 
+class TaskUserFilter(admin.SimpleListFilter):
+    """The filter of the list of the tasks that selects the tasks of one user.
+
+    The page of a user has a link to the list with this filter. The list then shows the name of
+    the user at its side, and a link that removes the filter.
+
+    Without a user in the request, the filter has no choice and the list does not show it. A
+    choice for each user makes a list that is too long for the side of the page.
+    """
+
+    title = "user"
+    parameter_name = "user"
+
+    def userid(self) -> int | None:
+        """Return the id in the request, or None if the request has no id or the value is not a number."""
+        try:
+            return int(self.value() or "")
+        except ValueError:
+            return None
+
+    @override
+    def lookups(self, request: HttpRequest, model_admin: t.Any) -> list[tuple[str, str]]:
+        value = self.value()
+        if value is None:
+            return []
+        userid = self.userid()
+        user = User.objects.filter(pk=userid).first() if userid is not None else None
+        # A value with no user is also a choice. The list then shows that it has a filter, and
+        # not all the tasks.
+        return [(value, user.username if user is not None else "Unknown user")]
+
+    @override
+    def queryset(self, request: HttpRequest, queryset: t.Any) -> t.Any:
+        if self.value() is None:
+            return queryset
+        userid = self.userid()
+        return queryset.filter(user_id=userid) if userid is not None else queryset.none()
+
+
 # pyrefly: ignore [implicit-any-type-argument]
 # ModelAdmin is generic only in django-stubs; at runtime it has no __class_getitem__, so
 # ModelAdmin[Task] as a base class raises TypeError on import. django-stubs-ext exists to
@@ -62,6 +101,7 @@ class CustomAdmin(admin.ModelAdmin):
     # the changelist renders Task.__str__, which reads task.user — a lazy load the admin's own
     # foreign-key detection cannot see, costing one User query per row without this
     list_select_related = ["user"]
+    list_filter = [TaskUserFilter]
 
     # make all fields read-only
     @override
@@ -169,8 +209,12 @@ class GroupActionForm(ActionForm):
 
 # the number of the tasks in the list of the last tasks on the page of a user
 LAST_TASKS_COUNT: t.Final = 10
-# the maximum number of the locations in the list of the locations on the page of a user
+# The number of the locations with a row of their own in the list of the locations on the page
+# of a user. One row shows the sum of the other locations.
 TASK_LOCATIONS_COUNT: t.Final = 10
+# The maximum number of the tasks that the list of the locations includes. The query for the
+# locations reads the row of each task that it counts, and a user can have very many tasks.
+TASK_LOCATIONS_TASKS = 20000
 
 
 def task_state(task: Task, *, runner_stale: bool) -> str:
@@ -197,8 +241,9 @@ def task_state(task: Task, *, runner_stale: bool) -> str:
 # A table is as wide as its longest word. Two styles keep each column of a table on the page.
 #
 # The style of a table cell that shows text from outside of the server. Such text can be one
-# long word, and the browser divides that word into lines.
-LONG_TEXT_STYLE: t.Final = "overflow-wrap: anywhere"
+# long word, and the browser divides that word into lines. An error message can have many lines,
+# and the cell keeps its line breaks.
+LONG_TEXT_STYLE: t.Final = "overflow-wrap: anywhere; white-space: pre-line"
 # The styles of the two boxes around a table, for a screen that is narrower than the table. The
 # inner box gives the table a horizontal scroll bar. The field is as wide as its contents, and
 # the grid column of the outer box has a minimum width of zero. Thus the field gets the width of
@@ -236,13 +281,16 @@ class GroupUserAdmin(UserAdmin):
         "last_tasks",
     )
 
-    # The date of the registration, the usage, and the queued tasks of each user. The usage sets
-    # the place of the tasks of the user in the queue; see
+    # The usage, the tasks that wait or run, and the date of the registration of each user. The
+    # usage sets the place of the tasks of the user in the queue; see
     # forcephot.queue.calculate_queue_positions. A click on the header of one of these columns
     # sorts the list by that column.
+    #
+    # The address of a sorted list has the position of the column (e.g. "?o=-6"). A new column
+    # thus goes at the end, and a saved address of a sorted list stays correct.
     @override
     def get_list_display(self, request: HttpRequest) -> t.Any:
-        return (*super().get_list_display(request), "date_joined", "usage_runtime", "usage_decayed", "queued_tasks")
+        return (*super().get_list_display(request), "usage_runtime", "usage_decayed", "queued_tasks", "date_joined")
 
     @override
     def get_fieldsets(self, request: HttpRequest, obj: t.Any = None) -> t.Any:
@@ -251,10 +299,10 @@ class GroupUserAdmin(UserAdmin):
         if obj is None:
             return fieldsets
         tasks: dict[str, t.Any] = {"fields": ["queued_tasks"]}
-        # The list of the users shows the usage and the number of the queued tasks to each staff
-        # member who can view the users. The targets of the tasks are data of the tasks, and they
-        # need the permission to view the tasks.
-        if admin.site.get_model_admin(Task).has_view_permission(request):
+        # The list of the users shows the usage and the number of the tasks that wait or run to
+        # each staff member who can view the users. The targets of the tasks are data of the
+        # tasks, and they need the permission to view the tasks.
+        if self.admin_site.get_model_admin(Task).has_view_permission(request):
             tasks["fields"] += ["tasks_total", "task_locations", "last_tasks"]
             # The total is not the number of the tasks that the user submitted; see
             # Task.delete and taskrunner.main.do_maintenance.
@@ -314,8 +362,9 @@ class GroupUserAdmin(UserAdmin):
         return f"{user.usage_decayed_sum / 3600:.1f} h"
 
     # The tasks of the user that wait or run. The Queue badge of the navigation bar shows the same
-    # number to the user.
-    @admin.display(description="Queued tasks", ordering="queued_tasks_count")
+    # number to the user. The label does not say "queued": that word is the state of one task
+    # that waits (Task.status), and this number includes the tasks that run.
+    @admin.display(description="Tasks that wait or run", ordering="queued_tasks_count")
     def queued_tasks(self, user: t.Any) -> int:
         return user.queued_tasks_count
 
@@ -345,9 +394,10 @@ class GroupUserAdmin(UserAdmin):
     @admin.display(description="Tasks in the database")
     def tasks_total(self, user: t.Any) -> str:
         return format_html(
-            '{} (<a href="{}?user__id__exact={}">show the list</a>)',
+            '{} (<a href="{}?{}={}">show the list</a>)',
             Task.objects.filter(user=user).count(),
-            reverse("admin:forcephot_task_changelist"),
+            reverse(f"{self.admin_site.name}:forcephot_task_changelist"),
+            TaskUserFilter.parameter_name,
             user.pk,
         )
 
@@ -357,11 +407,15 @@ class GroupUserAdmin(UserAdmin):
     # accounts of one person.
     @admin.display(description="Locations of the tasks")
     def task_locations(self, user: t.Any) -> str:
-        groups = (
-            Task.objects.filter(user=user)
-            .values_list("country_code", "region")
-            .annotate(tasks=Count("pk"), last=Max("timestamp"))
+        tasks_of_user = Task.objects.filter(user=user)
+        # The newest task that the list does not include, for a user with more tasks than the
+        # maximum. The index of the foreign key to the user gives this id with no read of a row.
+        excluded = list(
+            tasks_of_user.order_by("-pk").values_list("pk", flat=True)[TASK_LOCATIONS_TASKS : TASK_LOCATIONS_TASKS + 1]
         )
+        if excluded:
+            tasks_of_user = tasks_of_user.filter(pk__gt=excluded[0])
+        groups = tasks_of_user.values_list("country_code", "region").annotate(tasks=Count("pk"), last=Max("timestamp"))
         # Two groups can have one name. Each country code that has no name is an unknown location.
         # Such a code is no code, the code "XX", or a code that pycountry does not know, e.g. "XK".
         locations: dict[str, tuple[int, dt.datetime]] = {}
@@ -374,11 +428,12 @@ class GroupUserAdmin(UserAdmin):
             return "The user has no task in the database."
 
         ordered = sorted(locations.items(), key=lambda item: (-item[1][0], item[0]))
-        rows = [
-            (name, tasks, formats.localize(timezone.localtime(last)))
-            for name, (tasks, last) in ordered[:TASK_LOCATIONS_COUNT]
-        ]
-        if others := ordered[TASK_LOCATIONS_COUNT:]:
+        # One location above the maximum has a row of its own. A row for the sum of one location
+        # is not shorter, and it does not show the name of the location.
+        own_rows = TASK_LOCATIONS_COUNT + 1 if len(ordered) == TASK_LOCATIONS_COUNT + 1 else TASK_LOCATIONS_COUNT
+        shown, others = ordered[:own_rows], ordered[own_rows:]
+        rows = [(name, tasks, formats.localize(timezone.localtime(last))) for name, (tasks, last) in shown]
+        if others:
             lastother = max(last for _name, (_tasks, last) in others)
             rows.append(
                 (
@@ -387,9 +442,14 @@ class GroupUserAdmin(UserAdmin):
                     formats.localize(timezone.localtime(lastother)),
                 )
             )
-        return readonly_table(
+        table = readonly_table(
             ("Location", "Tasks", "Last task"),
             format_html_join("", "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", rows),
+        )
+        if not excluded:
+            return table
+        return format_html(
+            "{}<p>The list includes only the newest {} tasks of the user.</p>", table, TASK_LOCATIONS_TASKS
         )
 
     @admin.display(description=f"Last {LAST_TASKS_COUNT} tasks")
@@ -412,7 +472,7 @@ class GroupUserAdmin(UserAdmin):
             '<td style="{}">{}</td></tr>',
             (
                 (
-                    reverse("admin:forcephot_task_change", args=[task.pk]),
+                    reverse(f"{self.admin_site.name}:forcephot_task_change", args=[task.pk]),
                     task.pk,
                     formats.localize(timezone.localtime(task.timestamp)),
                     task.get_request_type_display(),
