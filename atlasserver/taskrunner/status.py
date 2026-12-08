@@ -8,7 +8,7 @@ mod_wsgi worker would then load all of that and keep it, only to read these few 
 
 Anything the two processes must agree on belongs here rather than in `main`, which the web app
 cannot reach: a value defined in both places can drift, and NUMSLOTS below is one the queue page
-and the runner's own pool size have to derive from the same number.
+and the task runner's own pool size have to derive from the same number.
 """
 
 import datetime as dt
@@ -16,20 +16,20 @@ import json
 import typing as t
 from pathlib import Path
 
-# the runner writes into its own log directory, which the web server process can read but does not
+# the task runner writes into its own log directory, which the web server process can read but does not
 # serve, so the status file is not reachable as a static asset
 LOG_DIR: Path = Path(__file__).resolve().parent / "logs"
 
 STATUS_PATH: Path = LOG_DIR / "taskrunner_status.json"
 
-# how often the runner refreshes the status file read by the /taskrunnerstatus.json endpoint
+# how often the task runner refreshes the status file read by the /taskrunnerstatus.json endpoint
 STATUS_WRITE_SECONDS: float = 15.0
 
-# How old the snapshot has to be before the runner counts as gone. Some missed writes, and not
+# How old the snapshot has to be before the task runner counts as gone. Some missed writes, and not
 # one, so that a single slow write does not raise a false alarm.
 STALE_AFTER_SECONDS: float = STATUS_WRITE_SECONDS * 4
 
-# How many tasks the runner executes at once. The runner sizes its process pool from this and
+# How many tasks the task runner executes at once. The task runner sizes its process pool from this and
 # reports it in the status file; the web app needs the same number to say how fast the queue drains
 # (the load factor on the stats page, and the wait estimate on the queue page).
 NUMSLOTS: int = 24
@@ -46,15 +46,15 @@ MAX_USER_SLOTS: int = 8
 
 
 def read_status() -> tuple[dict[str, t.Any], float]:
-    """Return the snapshot the runner last wrote, and how many seconds ago it wrote it.
+    """Return the snapshot the task runner last wrote, and how many seconds ago it wrote it.
 
     Raises when there is no usable snapshot: OSError when the file is missing or cannot be read,
     and KeyError, TypeError or ValueError when what it holds is not a status this version wrote.
-    Every caller is reporting on the runner rather than serving the file, so each one treats all of
+    Every caller is reporting on the task runner rather than serving the file, so each one treats all of
     those the same way -- as a runner that is not reporting.
 
-    Both the endpoint and the page render read the runner's state, and they must not be able to
-    disagree about it: one saying the runner is down while the other draws the box as though it
+    Both the endpoint and the page render read the task runner's state, and they must not be able to
+    disagree about it: one saying the task runner is down while the other draws the box as though it
     were up is the visible fault. Thus the read and the threshold below live here, next to the
     interval they are derived from, rather than once in each caller.
     """
