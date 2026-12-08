@@ -543,6 +543,11 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         extra_fields.update(client_location_fields(self.request))
         extra_fields["from_api"] = request_is_from_api(self.request)
 
+        # create() refuses a request with no account before it calls this method
+        userpk = self.request.user.pk
+        if userpk is None:
+            raise PermissionDenied
+
         # One transaction for the inserts and the positions. Each insert is otherwise committed on
         # its own with queuepos_relative NULL, and a reader between the two writes gets a task
         # that has no place in the queue; see next_queuepos_relative().
@@ -550,8 +555,8 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
             # The count of create() has no lock, and parallel submissions of one user each pass
             # it. The lock on the user row puts these submissions in a sequence, and each one
             # counts again before its insert.
-            get_user_model().objects.select_for_update().filter(pk=self.request.user.pk).first()
-            usertaskcount = Task.queued().filter(user_id=self.request.user.pk).count()
+            get_user_model().objects.select_for_update().filter(pk=userpk).first()
+            usertaskcount = Task.queued().filter(user_id=userpk).count()
             self.check_task_limit(usertaskcount, newtaskcount)
 
             serializer.save(**extra_fields)
