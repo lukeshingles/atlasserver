@@ -11,6 +11,9 @@ import requests
 # and this file is what users copy as a starting point
 TIMEOUT_SECONDS = 60
 
+# the poll stops at this number of throttled or failed requests in a row
+MAX_POLL_FAILURES = 20
+
 BASEURL = "https://fallingstar-data.com/forcedphot"
 
 if os.environ.get("ATLASFORCED_SECRET_KEY"):
@@ -29,7 +32,7 @@ else:
     else:
         print(f"ERROR {resp.status_code}")
         print(resp.text)
-        sys.exit()
+        sys.exit(1)
 
 
 headers = {"Authorization": f"Token {token}", "Accept": "application/json"}
@@ -58,16 +61,18 @@ while not task_url:
         else:
             print(f"ERROR {resp.status_code}")
             print(resp.text)
-            sys.exit()
+            sys.exit(1)
 
 
 result_url = None
 taskstarted_printed = False
+pollfailures = 0
 while not result_url:
     with requests.Session() as s:
         resp = s.get(task_url, headers=headers, timeout=TIMEOUT_SECONDS)
 
         if resp.status_code == 200:  # HTTP OK
+            pollfailures = 0
             if resp.json()["finishtimestamp"]:
                 if resp.json()["error_msg"]:
                     # the task finished without producing a result file, so there is nothing to wait for
@@ -83,10 +88,21 @@ while not result_url:
             else:
                 print(f"Waiting for job to start (queued at {resp.json()['timestamp']})")
                 time.sleep(4)
+        elif resp.status_code == 429 or resp.status_code >= 500:  # throttled, or a server error
+            # the body of a server error can be an HTML page, so the script does not read it as JSON
+            pollfailures += 1
+            if pollfailures >= MAX_POLL_FAILURES:
+                print(f"ERROR {resp.status_code} for {pollfailures} requests in a row")
+                print(resp.text)
+                sys.exit(1)
+            retryafter = resp.headers.get("Retry-After", "")
+            waittime = int(retryafter) if retryafter.isdigit() else 10
+            print(f"HTTP {resp.status_code}: trying again in {waittime} seconds")
+            time.sleep(waittime)
         else:
             print(f"ERROR {resp.status_code}")
             print(resp.text)
-            sys.exit()
+            sys.exit(1)
 
 with requests.Session() as s:
     result = s.get(result_url, headers=headers, timeout=TIMEOUT_SECONDS)

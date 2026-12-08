@@ -6619,6 +6619,167 @@ class ApiGuideTests(TestCase):
         assert block.index("raise_for_status()") < deleteat, "the delete is not after the download check"
         assert block.index("f.write(textdata)") < deleteat, "the delete is not after the result is saved"
 
+    @staticmethod
+    def example_sources() -> dict[str, str]:
+        """Return the two API examples: the script in static/ and the code blocks of the guide.
+
+        The blocks of the guide run as one script, from the imports to the download.
+        """
+        import html as htmlmodule
+
+        page = Path(settings.BASE_DIR, "atlasserver/forcephot/templates/apiguide.html").read_text(encoding="utf-8")
+        blocks = [
+            htmlmodule.unescape(block)
+            for block in re.findall(r"<pre[^>]*><code>(.*?)</code></pre>", page, flags=re.DOTALL)
+        ]
+        lastblock = next(index for index, block in enumerate(blocks) if "s.delete(task_url" in block)
+        return {
+            "apiexample.py": Path(settings.BASE_DIR, "static/apiexample.py").read_text(encoding="utf-8"),
+            "apiguide.html": "\n".join(blocks[: lastblock + 1]),
+        }
+
+    @staticmethod
+    def run_example(source: str, responses: dict[str, list[t.Any]]) -> tuple[t.Any, list[float], int]:
+        """Run an API example against a fake requests module.
+
+        `responses` gives the answers to each HTTP method in order. The last answer repeats.
+        Return the exit status (0 for a normal end), the sleep times, and the number of requests.
+        """
+        import types
+
+        calls = dict.fromkeys(responses, 0)
+
+        def respond(method: str) -> t.Any:
+            answers = responses[method]
+            answer = answers[min(calls[method], len(answers) - 1)]
+            calls[method] += 1
+            return answer
+
+        class Session:
+            def __enter__(self) -> t.Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+            def post(self, *_args: object, **_kwargs: object) -> t.Any:
+                return respond("POST")
+
+            def get(self, *_args: object, **_kwargs: object) -> t.Any:
+                return respond("GET")
+
+            def delete(self, *_args: object, **_kwargs: object) -> t.Any:
+                return respond("DELETE")
+
+        fakerequests = types.ModuleType("requests")
+        fakerequests.__dict__.update(Session=Session, post=lambda *_args, **_kwargs: respond("POST"))
+
+        sleeps: list[float] = []
+        status: t.Any = 0
+        # Only the entry of requests changes. mock.patch.dict(sys.modules) also removes the
+        # modules that the example imports, and numpy cannot load a second time in one process.
+        realrequests = sys.modules.get("requests")
+        sys.modules["requests"] = fakerequests
+        try:
+            with (
+                tempfile.TemporaryDirectory() as workdir,
+                contextlib.chdir(workdir),
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.dict(os.environ),
+                mock.patch("time.sleep", side_effect=sleeps.append),
+            ):
+                # with no stored token, the script logs in first, as the guide does
+                os.environ.pop("ATLASFORCED_SECRET_KEY", None)
+                try:
+                    exec(compile(source, "example", "exec"), {"__name__": "__main__"})  # noqa: S102
+                except SystemExit as exc:
+                    status = exc.code
+        finally:
+            if realrequests is None:
+                del sys.modules["requests"]
+            else:
+                sys.modules["requests"] = realrequests
+        return status, sleeps, sum(calls.values())
+
+    @staticmethod
+    def fake_response(status: int, body: t.Any = None, headers: dict[str, str] | None = None) -> t.Any:
+        import types
+
+        def raise_for_status() -> None:
+            if status >= 400:
+                msg = f"HTTP {status}"
+                raise RuntimeError(msg)
+
+        return types.SimpleNamespace(
+            status_code=status,
+            headers=headers or {},
+            text=body if isinstance(body, str) else json.dumps(body),
+            json=lambda: body,
+            raise_for_status=raise_for_status,
+        )
+
+    def example_responses(self, polls: list[t.Any]) -> dict[str, list[t.Any]]:
+        """Answer a login, a submission, the given polls, then a finished task and its result."""
+        taskbody = {"id": 5, "timestamp": "2026-01-01T00:00:00Z", "starttimestamp": None}
+        taskbody |= {"finishtimestamp": None, "error_msg": None, "result_url": None}
+        finished = taskbody | {
+            "starttimestamp": "2026-01-01T00:01:00Z",
+            "finishtimestamp": "2026-01-01T00:02:00Z",
+            "result_url": "https://example.com/result.txt",
+        }
+        return {
+            "POST": [
+                self.fake_response(200, {"token": "secrettoken"}),
+                self.fake_response(201, {"url": "https://example.com/queue/5/"}),
+            ],
+            "GET": [
+                *polls,
+                self.fake_response(200, finished),
+                self.fake_response(200, "###MJD m\n59000.0 18.0\n"),
+            ],
+            "DELETE": [self.fake_response(204, "")],
+        }
+
+    def test_the_examples_wait_and_poll_again_after_a_throttle_or_a_server_error(self) -> None:
+        throttled = self.fake_response(429, {"detail": "Request was throttled."}, {"Retry-After": "7"})
+        servererror = self.fake_response(503, "<html>Service Unavailable</html>")
+
+        for name, source in self.example_sources().items():
+            with self.subTest(example=name):
+                status, sleeps, _ = self.run_example(source, self.example_responses([throttled, servererror]))
+
+                assert status == 0, f"the example stopped with status {status!r}"
+                assert 7 in sleeps, "the example did not wait for the time that Retry-After gives"
+
+    def test_the_examples_give_up_after_many_server_errors_in_a_row(self) -> None:
+        servererror = self.fake_response(500, "<html>Server Error</html>")
+        responses = self.example_responses([])
+        responses["GET"] = [servererror]
+
+        for name, source in self.example_sources().items():
+            with self.subTest(example=name):
+                status, _, requestcount = self.run_example(source, responses)
+
+                assert status == 1, f"the example stopped with status {status!r}"
+                assert requestcount < 100, "the example did not give up"
+
+    def test_the_examples_exit_with_an_error_status_on_an_error(self) -> None:
+        refused = self.fake_response(400, {"detail": "Bad request."})
+        notfound = self.fake_response(404, {"detail": "Not found."})
+        loggedin = self.fake_response(200, {"token": "secrettoken"})
+
+        for name, source in self.example_sources().items():
+            for error, postanswers in (("login", [refused]), ("submit", [loggedin, refused])):
+                responses = self.example_responses([])
+                responses["POST"] = postanswers
+                with self.subTest(example=name, error=error):
+                    status, _, _ = self.run_example(source, responses)
+                    assert status == 1, f"the example stopped with status {status!r}"
+
+            with self.subTest(example=name, error="poll"):
+                status, _, _ = self.run_example(source, self.example_responses([notfound]))
+                assert status == 1, f"the example stopped with status {status!r}"
+
 
 class ContentNegotiationTests(TestCase):
     def setUp(self) -> None:
