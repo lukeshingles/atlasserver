@@ -72,6 +72,7 @@ from atlasserver.forcephot import views
 from atlasserver.forcephot import webhooks
 from atlasserver.forcephot.context_processors import queued_task_count
 from atlasserver.forcephot.misc import splitradeclist
+from atlasserver.forcephot.models import DeletedTaskAttempt
 from atlasserver.forcephot.models import PendingEmailVerification
 from atlasserver.forcephot.models import Task
 from atlasserver.forcephot.models import UsageDay
@@ -603,6 +604,71 @@ class FairShareQueueTests(TestCase):
         assert Task.objects.get(pk=recorded.pk).retry_after == retry_after
         calculate_queue_positions(running_taskids=set())
         assert sorted(task.pk for task in self.waiting()) == sorted([stopped.pk, waits.pk])
+
+    def test_a_new_task_runner_records_the_attempt_of_a_task_deleted_while_no_task_runner_ran(self) -> None:
+        (task,) = self.add_queued(self.light, 1)
+        now = timezone.now()
+        started = now - dt.timedelta(seconds=300)
+        # this instance is from before the start of the attempt, as the instance of a request can be
+        older = Task.objects.get(pk=task.pk)
+        with mock.patch.object(taskrunner_main, "log_general"):
+            taskrunner_main.mark_started(task)
+        Task.objects.filter(pk=task.pk).update(starttimestamp=started)
+        taskid = task.pk
+        # the task runner stopped, and the user deletes the task before the next task runner starts
+        assert not older.attempt_open
+        older.delete()
+        assert not Task.objects.filter(pk=taskid).exists()
+        messages: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # the old main loop wrote its status for the last time 60 seconds ago
+            statuspath = Path(tmpdir, "taskrunner_status.json")
+            lastwrite = (now - dt.timedelta(seconds=60)).isoformat()
+            statuspath.write_text(json.dumps({"written": lastwrite}), encoding="utf-8")
+            with mock.patch.object(runnerstatus, "STATUS_PATH", statuspath):
+                left = taskrunner_main.open_attempts(logfunc=messages.append)
+                assert [(attempt.taskid, attempt.userid, attempt.failed) for attempt in left] == [
+                    (taskid, self.light.pk, False)
+                ]
+                assert taskrunner_main.record_ended_attempts(left, logfunc=messages.append) == []
+                # a second start of a task runner finds no attempt
+                assert taskrunner_main.open_attempts(logfunc=messages.append) == []
+
+        # 240 seconds from the start to the last status
+        records = list(UsageDay.objects.filter(user=self.light))
+        assert sum(record.tasks for record in records) == 1
+        assert abs(sum(record.seconds for record in records) - 240.0) < 2.0, records
+        assert not DeletedTaskAttempt.objects.exists()
+
+    def test_a_task_deleted_while_the_task_runner_runs_gets_one_record(self) -> None:
+        (task,) = self.add_queued(self.light, 1)
+        with mock.patch.object(taskrunner_main, "log_general"):
+            taskrunner_main.mark_started(task)
+        taskid = task.pk
+        Task.objects.get(pk=taskid).delete()
+        assert list(DeletedTaskAttempt.objects.values_list("taskid", "user_id")) == [(taskid, self.light.pk)]
+
+        # the main loop records the end of the attempt when the slot process ends
+        assert taskrunner_main.record_attempt_end(taskid, self.light.pk, 100.0)
+        assert not DeletedTaskAttempt.objects.exists()
+        # the next task runner finds no attempt, and thus it adds no second record
+        with mock.patch.object(runnerstatus, "read_status", side_effect=OSError):
+            assert taskrunner_main.open_attempts(logfunc=lambda _msg: None) == []
+        records = list(UsageDay.objects.filter(user=self.light))
+        assert sum(record.tasks for record in records) == 1
+        assert abs(sum(record.seconds for record in records) - 100.0) < 1e-6, records
+
+    def test_a_deleted_task_with_no_attempt_leaves_no_row(self) -> None:
+        queued, finished = self.add_queued(self.light, 2)
+        with mock.patch.object(taskrunner_main, "log_general"):
+            taskrunner_main.mark_started(finished)
+            taskrunner_main.mark_finished(finished, error_msg=None)
+        # a queued task has no attempt, and a finished task keeps its row and its marker
+        queued.delete()
+        Task.objects.get(pk=finished.pk).delete()
+        assert not DeletedTaskAttempt.objects.exists()
+        assert Task.objects.get(pk=finished.pk).attempt_open
 
     def test_an_attempt_with_no_end_gets_no_run_time_when_there_is_no_status_file(self) -> None:
         stopped = self.add_queued(self.light, 1)[0]

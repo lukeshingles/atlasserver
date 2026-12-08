@@ -52,6 +52,7 @@ import sys
 from django.contrib.auth import get_user_model
 
 from atlasserver.forcephot import queue as taskqueue
+from atlasserver.forcephot.models import DeletedTaskAttempt
 from atlasserver.forcephot.models import jobfilename
 from atlasserver.forcephot.models import PendingEmailVerification
 from atlasserver.forcephot.models import Task
@@ -1521,7 +1522,9 @@ def record_attempt_end(
     The marker of the attempt (Task.attempt_open) makes one record for one attempt. This function
     removes the marker, and it makes the record only if the marker was there. A second call for
     the same attempt thus adds no usage. A task that its user deleted has no row for a marker,
-    and its attempt always gets the record.
+    and its attempt always gets the record. Task.delete keeps such an attempt in a row of
+    DeletedTaskAttempt for a task runner that starts later. This function deletes that row, and
+    thus the later task runner makes no second record; see open_attempts.
 
     The marker and the two records are one transaction: an attempt has all of them or none of
     them. An error of the database goes to the caller.
@@ -1531,6 +1534,7 @@ def record_attempt_end(
         if not marked and Task.objects.filter(pk=taskid).exists():
             return False
 
+        DeletedTaskAttempt.objects.filter(taskid=taskid).delete()
         taskqueue.charge_usage(userid, seconds, when=when)
         attempts = (
             Task.objects.filter(pk=taskid, finishtimestamp__isnull=True).values_list("attempt_count", flat=True).first()
@@ -1552,7 +1556,8 @@ def open_attempts(logfunc=log_general) -> list[EndedAttempt]:
     The main loop calls this before it starts a task and before it writes the status file. No
     slot process of this task runner exists at that time. Each attempt with the marker
     Task.attempt_open is thus an attempt of a task runner that stopped while the attempt had a
-    slot.
+    slot. Each row of DeletedTaskAttempt is such an attempt also: its user deleted the task, and
+    the marker went with the row of the task.
 
     The usage of such an attempt is the time from its start to its end:
 
@@ -1580,7 +1585,9 @@ def open_attempts(logfunc=log_general) -> list[EndedAttempt]:
 
     attempts: list[EndedAttempt] = []
     rows = Task.objects.filter(attempt_open=True).values_list("pk", "user_id", "starttimestamp", "finishtimestamp")
-    for taskid, userid, started, finished in rows:
+    # a deleted task did not finish
+    deleted = ((*row, None) for row in DeletedTaskAttempt.objects.values_list("taskid", "user_id", "started"))
+    for taskid, userid, started, finished in [*rows, *deleted]:
         end = finished or laststatus
         seconds = 0.0
         if end is not None and started is not None:
