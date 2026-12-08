@@ -1,10 +1,10 @@
 """The task runner's configuration that the web app also needs.
 
-Where the runner writes its status snapshot, how often, and how many tasks it runs at once.
+Where the task runner writes its status snapshot, how often, and how many tasks it runs at once.
 
-Split out of `main` so that the web server can read these without importing the runner. Importing
-`atlasserver.taskrunner.main` runs `django.setup()` and imports multiprocessing. Each mod_wsgi
-worker would then load all of that and keep it, only to read these few values.
+Split out of `main` so that the web server can read these without importing the task runner.
+Importing `atlasserver.taskrunner.main` runs `django.setup()` and imports multiprocessing. Each
+mod_wsgi worker would then load all of that and keep it, only to read these few values.
 
 Anything the two processes must agree on belongs here rather than in `main`, which the web app
 cannot reach: a value defined in both places can drift, and NUMSLOTS below is one the queue page

@@ -6,10 +6,12 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import math
 import multiprocessing as mp
 import os
 import pwd
 import shutil
+import smtplib
 import stat
 import subprocess
 import time
@@ -121,6 +123,11 @@ STOP_MARKER: t.Final = "atlasserver-stopped"
 # The directory on sc01 that holds the files of the tasks.
 REMOTE_RESULT_DIR: t.Final = "~/atlasserver/results"
 
+# The age after which the hourly maintenance removes a remote file of the task runner; see
+# remove_old_remote_files. An attempt writes its files for a maximum of TASK_MAXTIME_SECONDS. A
+# task waits a maximum of some minutes for its next attempt, which writes its files again.
+REMOTE_FILE_MAX_AGE_SECONDS: int = 24 * 3600
+
 # The state of a slot process for its stop signals; see request_stop. _stop_requested is True
 # after a stop signal. _defer_stop is True while the slot runs its attempt. A stop signal then
 # waits: the poll loop of runtask stops the remote command, and do_task records a collected result.
@@ -166,19 +173,57 @@ def log_general(msg: str, suffix: str = "") -> None:
 
     # archive the latest log when its last write was on an earlier UTC day. The check is
     # mtime-based so that the short-lived worker processes also rotate their slot logs
-    openmode = "a"
-    if logfile_latest.exists():
-        lastwrite = dt.datetime.fromtimestamp(logfile_latest.stat().st_mtime, tz=dt.UTC)
-        if lastwrite.date() < dtnow.date():
-            logfile_archive = Path(
-                runnerstatus.LOG_DIR,
-                f"fprunnerlog_{lastwrite.year:4d}-{lastwrite.month:02d}-{lastwrite.day:02d}{suffix}.txt",
-            )
+    if log_archive_path(logfile_latest, suffix, dtnow) is None:
+        with logfile_latest.open("a", encoding="utf-8") as flogfile:
+            flogfile.write(line + "\n")
+        return
+
+    # The main process and the slot processes write the main log, and each of them can archive
+    # it. The lock lets one process do the copy and the truncation. A process that waited for the
+    # lock reads the time of the last write again, and it finds the first line of the new day.
+    # The copy and the truncation keep the inode, because the `tee -a` of the supervisor keeps it open.
+    with log_rotation_lock(logfile_latest.with_suffix(".lock")):
+        openmode = "a"
+        logfile_archive = log_archive_path(logfile_latest, suffix, dtnow)
+        if logfile_archive is not None:
             shutil.copyfile(logfile_latest, logfile_archive)
             openmode = "w"
 
-    with logfile_latest.open(openmode) as flogfile:
-        flogfile.write(line + "\n")
+        with logfile_latest.open(openmode, encoding="utf-8") as flogfile:
+            flogfile.write(line + "\n")
+
+
+def log_archive_path(logfile_latest: Path, suffix: str, dtnow: dt.datetime) -> Path | None:
+    """Return the archive path of the latest log if its last write was on a UTC day before dtnow, or None."""
+    try:
+        lastwrite = dt.datetime.fromtimestamp(logfile_latest.stat().st_mtime, tz=dt.UTC)
+    except FileNotFoundError:
+        return None
+    if lastwrite.date() >= dtnow.date():
+        return None
+    return Path(
+        runnerstatus.LOG_DIR,
+        f"fprunnerlog_{lastwrite.year:4d}-{lastwrite.month:02d}-{lastwrite.day:02d}{suffix}.txt",
+    )
+
+
+@contextlib.contextmanager
+def log_rotation_lock(lockfile: Path) -> t.Generator[None]:
+    """Hold an exclusive lock on the lock file while the block runs; see log_general.
+
+    If the lock fails, the block runs with no lock. A log call must not stop because of the lock.
+    """
+    try:
+        flock = lockfile.open("a", encoding="utf-8")
+    except OSError:
+        yield
+        return
+
+    # the lock ends when the file closes
+    with flock:
+        with contextlib.suppress(OSError):
+            fcntl.flock(flock, fcntl.LOCK_EX)
+        yield
 
 
 def ssh_control_dir() -> Path:
@@ -314,8 +359,8 @@ def run_rsync(
     logfunc(" ".join(copycommand))
 
     try:
-        # Without a timeout, an rsync against a wedged host holds the slot without a limit. At the
-        # timeout, subprocess.run kills the process and reaps it.
+        # Without a timeout, an rsync to a host that does not reply holds the slot without a limit.
+        # At the timeout, subprocess.run kills the process and reaps it.
         result = subprocess.run(
             copycommand,
             capture_output=True,
@@ -393,7 +438,7 @@ def stop_remote_job(
     remote_stopfile), and the remote command ends at once if it finds this file after it writes
     its pid file. Because of this order, either the remote command finds the stop file, or this
     function finds the pid file. The stop file stays, because the remote command can start after
-    this function ends.
+    this function ends. The hourly maintenance removes it later; see remove_old_remote_files.
 
     With delete_files, the remote files of the task go also: the task has no row, and nothing
     collects them. Without it, only the pid file goes, because the next attempt of the task
@@ -439,6 +484,61 @@ def stop_remote_job(
         logfunc(f"{stopped}{', and deleted the remote files' if delete_files else ''}")
     else:
         logfunc(f"ERROR: could not stop the remote command (exit code {result.returncode}): {result.stderr.strip()}")
+
+
+def remove_old_remote_files(logfunc: t.Callable[[t.Any], None]) -> None:
+    """Remove the old files and directories of the tasks from the remote result directory.
+
+    A stop, a local time limit, a failed connection and a failed copy keep the remote files of an
+    attempt for the next attempt (see runtask). If the user deletes the task before that attempt,
+    no other step removes them.
+
+    The command removes only the names that the task runner writes: the files of jobfilename, the
+    stop files of remote_stopfile, and the task directories of SSOSTACK. Each entry must be older
+    than REMOTE_FILE_MAX_AGE_SECONDS. The command uses the stop connection of the first group of
+    slots (see ssh_connection_name), because the task runner opens no other connection to sc01.
+    A failure only writes a log line.
+    """
+    sshoptions = ssh_options(0, logfunc, stop=True)
+    if not sshoptions:
+        # An ssh with no options can open a connection of its own; see SSH_NO_OWN_CONNECTION.
+        logfunc("ERROR: there is no stop connection, so the old remote files stay")
+        return
+    if not open_ssh_master(0, sshoptions, logfunc, stop=True):
+        return
+
+    # find gives each name to rm after its test, and -maxdepth 1 keeps find out of the directories
+    # that rm removes. The regular expressions match the full path, and they have the same meaning
+    # for GNU find and BSD find.
+    command = (
+        f"find {REMOTE_RESULT_DIR} -mindepth 1 -maxdepth 1 "
+        r"\( -regex '.*/job[0-9][0-9]*\..*' -o -regex '.*/stop\.job[0-9][0-9]*\..*' "
+        r"-o -regex '.*/task[0-9][0-9]*' \) "
+        f"-mmin +{REMOTE_FILE_MAX_AGE_SECONDS // 60} -print -exec rm -rf -- {{}} +"
+    )
+    try:
+        result = subprocess.run(
+            ["ssh", *sshoptions, REMOTE_SERVER, command],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=REMOTE_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as ex:
+        logfunc(f"ERROR: could not remove the old remote files: {ex}")
+        return
+
+    if result.returncode != 0:
+        logfunc(
+            f"ERROR: could not remove the old remote files (exit code {result.returncode}): {result.stderr.strip()}"
+        )
+        return
+
+    logfunc(
+        f"Removed {len(result.stdout.splitlines())} remote files and directories that are older than "
+        f"{REMOTE_FILE_MAX_AGE_SECONDS // 3600} hours"
+    )
 
 
 def request_stop(signum: int, frame: object) -> None:
@@ -568,10 +668,10 @@ def build_fp_command(task, remoteresultfile: Path) -> str:
 def build_ssostack_command(task, remoteresultfile: Path, remotedatafile: Path, remotetaskdir: Path) -> str:
     """Return the remote shell command for a solar system object image stack task."""
     atlascommand = f"/atlas/bin/stack_rock.sh '{task.mpc_name}'"
-    atlascommand += (  # stack_rock.sh doesn't support float mjds
-        f" {float(task.mjd_min) if task.mjd_min else 0:.0f}"
-    )
-    atlascommand += f" {float(task.mjd_max) if task.mjd_max else mjdnow():.0f}"
+    # stack_rock.sh accepts only whole MJDs. The range rounds outward, and thus it contains each
+    # day of the requested range.
+    atlascommand += f" {math.floor(float(task.mjd_min)) if task.mjd_min else 0}"
+    atlascommand += f" {math.ceil(float(task.mjd_max) if task.mjd_max else mjdnow())}"
     atlascommand += f" outdir={remotetaskdir}"
     # 2026-06-03 KWS Need to add tdo to sites. The whole command is passed to ssh as a single
     # argument and evaluated by one remote shell, so plain quotes are what's needed here:
@@ -941,7 +1041,8 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
     ):
         # the fallback matters: an empty error message is falsy, and the task would be retried
         # forever instead of being marked as finished
-        errortext = localresultfile.with_suffix(".txt").read_text()[:512].strip()
+        # replace, for the reason in run_rsync
+        errortext = localresultfile.with_suffix(".txt").read_text(encoding="utf-8", errors="replace")[:512].strip()
         return localresultfile, errortext or "No image stack was produced."
 
     if not localresultfile.exists():
@@ -1059,6 +1160,29 @@ def notify_finished(task, logfunc) -> None:
     send_email_if_needed(task=task, logfunc=logfunc)
 
 
+def email_refusal_is_permanent(ex: Exception) -> bool:
+    """Return True if the mail server refused the email with a permanent reply (a 5xx code).
+
+    A new try of such an email gets the same refusal, and the maintenance tries each hour. Thus the
+    batch keeps its marker. Examples are an address that does not exist and an email that is too large.
+
+    Each other error gets a new try, because it can go away. Examples are:
+
+    - no connection, a time limit, or a closed connection;
+    - a temporary reply (a 4xx code);
+    - an attachment that went before the attachment step;
+    - an error of the configuration of this server: a refused login or a refused sender address.
+    """
+    if isinstance(ex, smtplib.SMTPRecipientsRefused):
+        codes = [code for code, _message in ex.recipients.values()]
+        return bool(codes) and all(500 <= code < 600 for code in codes)
+
+    if isinstance(ex, (smtplib.SMTPAuthenticationError, smtplib.SMTPSenderRefused)):
+        return False
+
+    return isinstance(ex, smtplib.SMTPResponseException) and 500 <= ex.smtp_code < 600
+
+
 def send_email_if_needed(task, logfunc) -> bool:
     """Send an email to the user if requested and all tasks in the batch are finished.
 
@@ -1083,10 +1207,14 @@ def send_email_if_needed(task, logfunc) -> bool:
 
     taskdesclist = []
     localresultfilelist = []
-    batchtasks = Task.objects.all().filter(user_id=task.user_id, send_email=True, timestamp=task.timestamp)
+    # Not the archived tasks: their user deleted them, and the email must not show them. An archived
+    # task is always finished, because a delete removes the row of an unfinished task.
+    batchtasks = Task.live().filter(user_id=task.user_id, send_email=True, timestamp=task.timestamp)
+    batchtaskids = []
 
     for batchtask in batchtasks:
         batchtaskcount += 1
+        batchtaskids.append(batchtask.id)
         if not batchtask.finishtimestamp and batchtask.id != task.id:
             batchtasks_unfinished += 1
         else:
@@ -1105,37 +1233,60 @@ def send_email_if_needed(task, logfunc) -> bool:
 
     if batchtasks_unfinished == 0:
         # Two tasks of one batch can finish in two slots at the same time. Each slot then finds
-        # no unfinished task in the batch. The update below changes rows for the first slot only,
-        # and thus only that slot sends the email.
-        if not batchtasks.filter(email_sent=False).update(email_sent=True):
+        # no unfinished task in the batch. The lock and the update below change rows for the first
+        # slot only, and thus only that slot sends the email. The ids are the rows that this call
+        # marks, and a failed send removes the marker from these rows only.
+        with transaction.atomic():
+            markedids = list(
+                Task.objects.select_for_update()
+                .filter(id__in=batchtaskids, email_sent=False)
+                .values_list("id", flat=True)
+            )
+            marked = Task.objects.filter(id__in=markedids, email_sent=False).update(email_sent=True)
+        if not marked:
             logfunc("A different slot sends the email for this batch")
             return False
 
         logfunc(f"Sending email to {task.user.email} containing {batchtaskcount} tasks")
 
-        message = EmailMessage(
-            subject="ATLAS forced photometry results",
-            body=("Your forced photometry results are available for:\n\n" + "\n".join(taskdesclist) + "\n\n"),
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            to=[task.user.email],
-        )
-
-        # all the data files first, then the plots, while the total stays below 22 MB
-        attach_size_mb = 0.0
-        for attachment in [*localresultfilelist, *(path.with_suffix(".pdf") for path in localresultfilelist)]:
-            if attachment.exists():
-                filesize_mb = attachment.stat().st_size / 1024.0 / 1024.0
-                if (attach_size_mb + filesize_mb) < 22:
-                    attach_size_mb += filesize_mb
-                    message.attach_file(str(attachment))
-
+        # An error must not go out of this function. In a slot process, the error would end the
+        # process with the marker set. In the maintenance, it would stop the emails of the other batches.
         try:
+            message = EmailMessage(
+                subject="ATLAS forced photometry results",
+                body=("Your forced photometry results are available for:\n\n" + "\n".join(taskdesclist) + "\n\n"),
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                to=[task.user.email],
+            )
+
+            # all the data files first, then the plots, while the total stays below 22 MB. A file
+            # can go between the check and the attachment.
+            attach_size_mb = 0.0
+            for attachment in [*localresultfilelist, *(path.with_suffix(".pdf") for path in localresultfilelist)]:
+                if attachment.exists():
+                    filesize_mb = attachment.stat().st_size / 1024.0 / 1024.0
+                    if (attach_size_mb + filesize_mb) < 22:
+                        attach_size_mb += filesize_mb
+                        message.attach_file(str(attachment))
+
             message.send()
-        except OSError as ex:
-            # smtplib.SMTPException is a subclass of OSError, thus this clause also catches it.
-            # a refused recipient or an unreachable mail server must not propagate: it would kill
-            # the worker before the task is marked finished, and the task would be re-run forever
-            logfunc(f"ERROR: could not send email to {task.user.email}: {ex}")
+        except Exception as ex:  # noqa: BLE001 (the slot process must continue; see above)
+            if email_refusal_is_permanent(ex):
+                logfunc(
+                    f"ERROR: could not send email to {task.user.email}: {ex}. "
+                    "The refusal is permanent, so the task runner does not try again."
+                )
+                return False
+
+            logfunc(
+                f"ERROR: could not send email to {task.user.email}: {ex}. The maintenance tries again within an hour."
+            )
+            # The maintenance sends the email of each finished batch with no marker; see
+            # send_pending_batch_emails.
+            try:
+                Task.objects.filter(id__in=markedids).update(email_sent=False)
+            except (DatabaseError, InterfaceError) as dbex:
+                logfunc(f"ERROR: could not remove the email marker of the batch: {dbex}")
             return False
         return True
 
@@ -1935,6 +2086,49 @@ def do_maintenance(heartbeat: t.Callable[[], None] | None = None):
     batches = send_pending_batch_emails(logfunc=logfunc, heartbeat=heartbeat)
     logfunc(f"Sent the email of {batches} batches whose last unfinished task went before it finished")
 
+    if heartbeat is not None:
+        heartbeat()
+    remove_old_remote_files(logfunc)
+
+
+# The minimum time between two log lines of one repeated error of the main loop; see RepeatedErrorLog.
+REPEATED_ERROR_LOG_SECONDS: float = 60.0
+
+
+class RepeatedErrorLog:
+    """Write the error of one step of the main loop to the log, a maximum of one time in each interval.
+
+    During an outage of the database, the same step fails on each pass of the main loop, which is
+    two times each second. The first error goes to the log at once. The next error goes to the log
+    after the interval, with the number of errors that the log did not show.
+    """
+
+    def __init__(
+        self,
+        logfunc: t.Callable[[str], None],
+        interval: float = REPEATED_ERROR_LOG_SECONDS,
+        clock: t.Callable[[], float] = time.perf_counter,
+    ) -> None:
+        """Write to logfunc, a maximum of one time in each interval of seconds of the clock."""
+        self.logfunc = logfunc
+        self.interval = interval
+        self.clock = clock
+        self.lastlog: float | None = None
+        self.notlogged = 0
+
+    def __call__(self, msg: str) -> None:
+        """Write the message to the log, or count it if the last log line is more recent than the interval."""
+        now = self.clock()
+        if self.lastlog is not None and (now - self.lastlog) < self.interval:
+            self.notlogged += 1
+            return
+
+        if self.notlogged:
+            msg += f" ({self.notlogged} errors since the last log line)"
+        self.logfunc(msg)
+        self.lastlog = now
+        self.notlogged = 0
+
 
 def main() -> None:
     """Run queued tasks and clean up on old tasks."""
@@ -1976,10 +2170,22 @@ def main() -> None:
     dispatch_waits_since: float | None = None
     printedwaiting = False
 
+    # An error of the database must not go out of main(). The interpreter then waits for each slot
+    # process, for up to TASK_MAXTIME_SECONDS, and no task starts in that time. The loop does not
+    # stop the slots, because a stop signal makes each slot stop its remote command.
+    status_error_log = RepeatedErrorLog(logfunc)
+    dispatch_error_log = RepeatedErrorLog(logfunc)
+
     def refresh_status(maintenance: bool = False) -> None:
-        """Write the status snapshot now, and reset the interval that would have written it."""
+        """Write the status snapshot now, and reset the interval that would have written it.
+
+        After an error of the database, the next write is after the interval, and not on the next pass.
+        """
         nonlocal last_statustime
-        write_status(procs_taskids=procs_taskids, numslots=numslots, maintenance=maintenance)
+        try:
+            write_status(procs_taskids=procs_taskids, numslots=numslots, maintenance=maintenance)
+        except (DatabaseError, InterfaceError) as ex:
+            status_error_log(f"ERROR: could not write the status file: {ex}")
         last_statustime = time.perf_counter()
 
     def maintenance_heartbeat() -> None:
@@ -2118,20 +2324,27 @@ def main() -> None:
             continue
         slotid = procs.index(None)
 
-        # one query rather than a count() followed by a first(): the count was only used for a log
-        # line, and is fetched below only when a task is actually dispatched
-        task = next_task(procs_taskids.values(), procs_userids.values())
+        # The slot stays free after an error of the database, and the next pass tries again.
+        try:
+            # one query rather than a count() followed by a first(): the count was only used for a log
+            # line, and is fetched below only when a task is actually dispatched
+            task = next_task(procs_taskids.values(), procs_userids.values())
 
-        if task is None:
-            # nothing runnable. That is either an empty queue or a queue holding only tasks that
-            # are in the slots or have no position yet, and only the former should slow the polling
-            if not printedwaiting and not queuedtasks.exists():
-                logfunc("Waiting for tasks...")
-                printedwaiting = True
+            if task is None:
+                # nothing runnable. That is either an empty queue or a queue holding only tasks that
+                # are in the slots or have no position yet, and only the former should slow the polling
+                if not printedwaiting and not queuedtasks.exists():
+                    logfunc("Waiting for tasks...")
+                    printedwaiting = True
+                continue
+
+            queuedcount = queuedtasks.count()
+        except (DatabaseError, InterfaceError) as ex:
+            dispatch_error_log(f"ERROR: could not read the queue: {ex}")
             continue
 
         printedwaiting = False
-        logfunc(f"Unfinished tasks in queue: {queuedtasks.count()}")
+        logfunc(f"Unfinished tasks in queue: {queuedcount}")
         logfunc(f"Running task {task.id} in slot {slotid}")
         # Caught, for the reason the renumbering above is: an exception here leaves main(), and
         # the interpreter then waits for every running worker before the supervisor can start
