@@ -2102,6 +2102,56 @@ class EmailChangeTests(TestCase):
         assert "already exists" in response.content.decode().lower()
         assert not django_mail.outbox, "a confirmation went to an address that is already taken"
 
+    @staticmethod
+    def make_unverified_account(email: str) -> User:
+        """Return an account that waits for the confirmation of its address, as register makes it."""
+        unverified = User.objects.create_user(username="squatter", email=email, password=None, is_active=False)
+        PendingEmailVerification.objects.create(user=unverified)
+        return unverified
+
+    def test_an_unverified_account_does_not_block_an_email_change(self) -> None:
+        # Registration replaces such an account, and a resend keeps it for ever.
+        unverified = self.make_unverified_account("pending@example.com")
+        self.client.force_login(self.user)
+
+        asked = self.request_email_change("pending@example.com")
+
+        assert "already exists" not in asked.content.decode().lower()
+        assert len(django_mail.outbox) == 1, len(django_mail.outbox)
+
+        confirmed = self.client.post(self.confirmation_link())
+
+        assert confirmed.status_code == 200, confirmed.status_code
+        self.user.refresh_from_db()
+        assert self.user.email == "pending@example.com"
+        assert not User.objects.filter(pk=unverified.pk).exists(), "the unverified account still has the address"
+
+    def test_an_unverified_account_made_after_the_request_does_not_block_the_confirmation(self) -> None:
+        self.client.force_login(self.user)
+        self.request_email_change("pending@example.com")
+        unverified = self.make_unverified_account("pending@example.com")
+
+        confirmed = self.client.post(self.confirmation_link())
+
+        assert confirmed.status_code == 200, confirmed.status_code
+        self.user.refresh_from_db()
+        assert self.user.email == "pending@example.com"
+        assert not User.objects.filter(pk=unverified.pk).exists()
+
+    def test_an_account_verified_before_the_confirmation_keeps_its_address(self) -> None:
+        unverified = self.make_unverified_account("pending@example.com")
+        self.client.force_login(self.user)
+        self.request_email_change("pending@example.com")
+        unverified.is_active = True
+        unverified.save()
+
+        refused = self.client.post(self.confirmation_link())
+
+        assert refused.status_code == 400, refused.status_code
+        self.user.refresh_from_db()
+        assert self.user.email == "old@example.com"
+        assert User.objects.filter(pk=unverified.pk, email="pending@example.com").exists()
+
     @override_settings(SITE_ORIGIN="https://fallingstar-data.com")
     def test_the_confirmation_link_ignores_the_host_header_too(self) -> None:
         # same exposure as the verification link, and the same fix
@@ -6834,6 +6884,69 @@ class CallbackUrlResolutionTests(TestCase):
 
         assert resolve.call_count == 1, f"{resolve.call_count} resolver threads for one stuck host"
 
+    def submit_with_callback(self) -> t.Any:
+        return self.client.post(
+            reverse("task-list"),
+            data=json.dumps({"ra": 1.0, "dec": 2.0, "callback_url": "https://slow.example.com/hook"}),
+            content_type="application/json",
+            HTTP_ACCEPT="application/json",
+        )
+
+    def test_a_user_whose_resolves_time_out_is_refused_without_a_resolve(self) -> None:
+        # Each timeout holds a web worker. One account must not hold all the workers.
+        self.client.force_login(self.user)
+        caches["throttle"].clear()
+        self.addCleanup(caches["throttle"].clear)
+        release = threading.Event()
+
+        def stuck(*args: t.Any, **kwargs: t.Any) -> t.Any:
+            release.wait(5)
+            return []
+
+        with (
+            mock.patch("socket.getaddrinfo", side_effect=stuck) as resolve,
+            mock.patch.object(webhooks, "CALLBACK_RESOLVE_TIMEOUT_SECONDS", 0.1),
+            mock.patch.object(webhooks, "_resolver_slots", threading.BoundedSemaphore(8)),
+        ):
+            try:
+                for _ in range(webhooks.CALLBACK_RESOLVE_TIMEOUT_LIMIT):
+                    timedout = self.submit_with_callback()
+                    assert timedout.status_code == 400, timedout.content
+                    assert "could not be resolved within" in timedout.content.decode(), timedout.content
+                resolves = resolve.call_count
+
+                refused = self.submit_with_callback()
+            finally:
+                release.set()
+
+        assert resolves == webhooks.CALLBACK_RESOLVE_TIMEOUT_LIMIT, resolves
+        assert refused.status_code == 400, refused.content
+        assert "too many callback URLs" in refused.content.decode(), refused.content
+        assert resolve.call_count == resolves, "a user over the budget started a resolve"
+        assert not Task.objects.filter(user=self.user).exists()
+
+    def test_full_resolver_slots_refuse_at_once_and_spend_no_budget(self) -> None:
+        # The threads of other users can hold the slots, so this refusal is not a timeout of this user.
+        self.client.force_login(self.user)
+        caches["throttle"].clear()
+        self.addCleanup(caches["throttle"].clear)
+        slots = threading.BoundedSemaphore(1)
+        slots.acquire()
+
+        with (
+            mock.patch("socket.getaddrinfo") as resolve,
+            mock.patch.object(webhooks, "_resolver_slots", slots),
+        ):
+            started = time.monotonic()
+            responses = [self.submit_with_callback() for _ in range(webhooks.CALLBACK_RESOLVE_TIMEOUT_LIMIT + 1)]
+            elapsed = time.monotonic() - started
+
+        assert elapsed < 1.0, f"{len(responses)} refusals took {elapsed:.1f}s"
+        for response in responses:
+            assert response.status_code == 400, response.content
+            assert "could not be resolved within" in response.content.decode(), response.content
+        resolve.assert_not_called()
+
 
 @override_settings(DEBUG=False)
 class CallbackUrlValidationTests(TestCase):
@@ -9545,6 +9658,27 @@ class RegistrationVerificationTests(TestCase):
         assert response.status_code == 200
         assert "on its way" in response.content.decode()
 
+    def test_resend_is_rate_limited_per_client_address(self) -> None:
+        # Each posted address writes one entry to the throttle cache. A full cache deletes a third
+        # of all its entries at random, and these include the login-failure counters.
+        # The counter of the client address is common to each test that posts from 127.0.0.1.
+        self.addCleanup(caches["throttle"].clear)
+        limit = views.RESEND_VERIFICATION_WINDOW_LIMIT
+        for number in range(limit):
+            response = self.client.post(reverse("resend_verification"), {"email": f"probe{number}@example.com"})
+            assert response.status_code == 200, response.status_code
+
+        with mock.patch.object(views, "take_send_permit", wraps=views.take_send_permit) as permit:
+            blocked = self.client.post(reverse("resend_verification"), {"email": "onemore@example.com"})
+
+        assert blocked.status_code == 429, blocked.status_code
+        assert blocked["Retry-After"] == str(int(views.RESEND_VERIFICATION_WINDOW_SECONDS))
+        assert "on its way" not in blocked.content.decode()
+        assert "Too many verification requests" in blocked.content.decode()
+        permit.assert_not_called()
+        emailkey = hashlib.sha256(b"onemore@example.com").hexdigest()
+        assert caches["throttle"].get(f"resendverification-{emailkey}") is None
+
     def test_the_registration_window_does_not_restart_on_each_attempt(self) -> None:
         """A fixed window, not a rolling one.
 
@@ -10396,6 +10530,128 @@ class ApiTokenPageTests(TestCase):
         self.client.post(reverse("apitoken"), data={"action": "regenerate"})
         assert Token.objects.get(user=self.other).key == otherkey, "another user's token was replaced"
 
+    def test_the_page_says_that_a_password_change_deletes_the_token(self) -> None:
+        content = self.client.get(reverse("apitoken")).content.decode()
+
+        assert "A change or a reset of your password deletes the token." in content
+
+
+class ApiTokenPasswordChangeTests(TestCase):
+    """The API token has no expiry, so a change or a reset of the password deletes it.
+
+    A new hash that a login writes after a change of the hasher is not a change of the password.
+    """
+
+    oldpassword = "the-old-password-123"
+    newpassword = "a-new-password-for-the-test"
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="tokenowner", email="owner@example.com", password=self.oldpassword
+        )
+        self.other = User.objects.create_user(username="bystander", email="by@example.com", password=self.oldpassword)
+        self.token = Token.objects.create(user=self.user)
+        self.othertoken = Token.objects.create(user=self.other)
+        caches["throttle"].clear()
+        self.addCleanup(caches["throttle"].clear)
+
+    def assert_token_deleted(self) -> None:
+        assert not Token.objects.filter(user=self.user).exists(), "the token survived the new password"
+        assert Token.objects.filter(pk=self.othertoken.pk).exists(), "the token of another user was deleted"
+
+    def assert_token_kept(self) -> None:
+        assert Token.objects.filter(pk=self.token.pk).exists(), "the token was deleted"
+
+    def test_the_password_change_page_deletes_the_token(self) -> None:
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("password_change"),
+            {"old_password": self.oldpassword, "new_password1": self.newpassword, "new_password2": self.newpassword},
+        )
+
+        assert response.status_code == 302, response.status_code
+        self.assert_token_deleted()
+
+    def test_a_password_reset_deletes_the_token(self) -> None:
+        from django.contrib.auth.tokens import default_token_generator
+        from django.utils.encoding import force_bytes
+        from django.utils.http import urlsafe_base64_encode
+
+        uidb64 = urlsafe_base64_encode(force_bytes(self.user.pk))
+        link = reverse(
+            "password_reset_confirm",
+            kwargs={"uidb64": uidb64, "token": default_token_generator.make_token(self.user)},
+        )
+        # Django moves the token from the URL to the session, and redirects to a URL without it.
+        setpasswordurl = self.client.get(link)["Location"]
+
+        response = self.client.post(
+            setpasswordurl, {"new_password1": self.newpassword, "new_password2": self.newpassword}
+        )
+
+        assert response.status_code == 302, response.status_code
+        self.user.refresh_from_db()
+        assert self.user.check_password(self.newpassword)
+        self.assert_token_deleted()
+
+    def test_the_admin_password_change_of_another_account_deletes_the_token(self) -> None:
+        admin_user = User.objects.create_superuser(username="root", email="root@example.com", password=self.oldpassword)
+        self.client.force_login(admin_user)
+
+        response = self.client.post(
+            reverse("admin:auth_user_password_change", args=[self.user.pk]),
+            {"password1": self.newpassword, "password2": self.newpassword, "usable_password": "true"},
+        )
+
+        assert response.status_code == 302, response.content
+        self.assert_token_deleted()
+
+    def test_the_admin_password_change_of_the_own_account_deletes_the_token(self) -> None:
+        self.user.is_staff = True
+        self.user.save()
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("admin:password_change"),
+            {"old_password": self.oldpassword, "new_password1": self.newpassword, "new_password2": self.newpassword},
+        )
+
+        assert response.status_code == 302, response.content
+        self.assert_token_deleted()
+
+    def test_set_password_and_save_deletes_the_token(self) -> None:
+        # for example, manage.py changepassword
+        self.user.set_password(self.newpassword)
+        self.user.save()
+
+        self.assert_token_deleted()
+
+    def test_a_save_with_no_new_password_keeps_the_token(self) -> None:
+        self.user.email = "moved@example.com"
+        self.user.save()
+        self.client.login(username="tokenowner", password=self.oldpassword)
+
+        self.assert_token_kept()
+
+    def test_a_new_hash_from_a_login_keeps_the_token(self) -> None:
+        # The stored hash is from MD5PasswordHasher. With PBKDF2PasswordHasher first in the list,
+        # the login writes a new PBKDF2 hash of the same password.
+        assert self.user.password.startswith("md5$"), self.user.password
+
+        with override_settings(
+            PASSWORD_HASHERS=[
+                "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+                "django.contrib.auth.hashers.MD5PasswordHasher",
+            ]
+        ):
+            loggedin = self.client.login(username="tokenowner", password=self.oldpassword)
+
+        assert loggedin
+        self.user.refresh_from_db()
+        assert self.user.password.startswith("pbkdf2_sha256$"), "the login wrote no new hash"
+        self.assert_token_kept()
+
 
 class ReadThrottleTests(TestCase):
     """GET used to return True unconditionally, so reads were entirely unlimited.
@@ -10850,6 +11106,22 @@ class FailedLoginBudgetTests(TestCase):
 
         assert viapage.status_code == 429, viapage.status_code
         assert "_auth_user_id" not in self.client.session
+
+    def test_the_api_refusals_send_a_retry_after(self) -> None:
+        # the same header as the refusal of the login page
+        with mock.patch.object(throttles, "LOGIN_FAILURE_LIMIT", 3):
+            for _ in range(3):
+                self.client.post(reverse("login"), {"username": "guessed", "password": "wrong"})
+
+            viaheader = self.client.get(
+                reverse("task-list"), HTTP_ACCEPT="application/json", HTTP_AUTHORIZATION=self.basic("pw12345678")
+            )
+            viatoken = self.client.post(reverse("api-token-auth"), {"username": "guessed", "password": "pw12345678"})
+
+        for response in (viaheader, viatoken):
+            assert response.status_code == 429, response.status_code
+            assert response["Retry-After"] == str(int(throttles.LOGIN_FAILURE_WINDOW_SECONDS)), response.headers
+            assert response.json()["detail"].startswith(throttles.LOGIN_LIMIT_MESSAGE), response.content
 
 
 class SendPermitTests(SimpleTestCase):
@@ -12171,6 +12443,34 @@ class InvalidCursorTests(TestCase):
         )
 
         assert response.status_code == 404, response.content
+
+    def test_a_date_outside_the_range_of_a_datetime_answers_404(self) -> None:
+        # The conversion of each of these positions to UTC goes past year 9999 or before year 1.
+        for position in (b"9999-12-31T23:59:59-23:00", b"0001-01-01T00:00:00%2B23:00"):
+            for ordering in ("timestamp", "-timestamp"):
+                for reverse_flag in (b"", b"&r=1"):
+                    cursor = base64.b64encode(b"p=" + position + reverse_flag).decode()
+                    with self.subTest(position=position, ordering=ordering, reverse=reverse_flag):
+                        response = self.client.get(
+                            f"{reverse('task-list')}?ordering={ordering}&cursor={cursor}",
+                            HTTP_ACCEPT="application/json",
+                        )
+
+                        assert response.status_code == 404, response.content
+
+    def test_a_date_with_an_offset_still_pages(self) -> None:
+        # The position goes to the filter as UTC. A task at 12:00 UTC is after 13:00+02:00.
+        task = Task.objects.get(user=self.user)
+        task.timestamp = dt.datetime(2024, 1, 1, 12, 0, tzinfo=dt.UTC)
+        task.save(update_fields=["timestamp"])
+        cursor = base64.b64encode(b"p=2024-01-01T13:00:00%2B02:00").decode()
+
+        response = self.client.get(
+            f"{reverse('task-list')}?ordering=timestamp&cursor={cursor}", HTTP_ACCEPT="application/json"
+        )
+
+        assert response.status_code == 200, response.content
+        assert [row["id"] for row in response.json()["results"]] == [task.id], response.content
 
 
 class ImageRequestOfAnUnfinishedTaskTests(TestCase):

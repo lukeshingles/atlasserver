@@ -129,7 +129,7 @@ class ObtainAuthTokenThrottled(ObtainAuthToken):
     @sensitive_variables("body")
     def post(self, request: Request, *args: t.Any, **kwargs: t.Any) -> Response:
         if login_failures_exceeded(request):
-            raise Throttled(detail=LOGIN_LIMIT_MESSAGE)
+            raise Throttled(wait=LOGIN_FAILURE_WINDOW_SECONDS, detail=LOGIN_LIMIT_MESSAGE)
 
         try:
             return super().post(request, *args, **kwargs)

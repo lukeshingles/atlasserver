@@ -130,6 +130,12 @@ MAX_USER_TASKS = 500
 # Shortest gap between two verification emails to the same address, see resend_verification.
 RESEND_VERIFICATION_INTERVAL_SECONDS: t.Final = 60
 
+# Requests to resend a verification email allowed from one client address per window. Each request
+# can write one entry for its address to the throttle cache. Thus the limit also bounds the entries
+# that one client can write. See resend_verification.
+RESEND_VERIFICATION_WINDOW_SECONDS: t.Final = 600
+RESEND_VERIFICATION_WINDOW_LIMIT: t.Final = 5
+
 # The same, for the address-change confirmations one account can ask for. See change_email.
 EMAIL_CHANGE_INTERVAL_SECONDS: t.Final = 60
 
@@ -1736,21 +1742,7 @@ def register(request):
                     # An account that waits for the confirmation of this address gives way to
                     # this one; see RegistrationForm.clean_email. Its verification link then
                     # stops working, because the link names an account that does not exist.
-                    #
-                    # The rows of the accounts are locked first, and is_active is read again
-                    # under the lock. verify_email locks the same row before it activates the
-                    # account. Without the lock, the delete can read the id of an inactive
-                    # account, wait for the activation, and then delete an account whose owner
-                    # verified it. Only the rows of auth_user are locked, in the order that
-                    # verify_email also uses.
-                    candidates = list(unverified_accounts_at(form.cleaned_data["email"]).values_list("pk", flat=True))
-                    replaced = list(
-                        get_user_model()
-                        .objects.select_for_update()
-                        .filter(pk__in=candidates, is_active=False)
-                        .values_list("pk", flat=True)
-                    )
-                    get_user_model().objects.filter(pk__in=replaced).delete()
+                    delete_unverified_accounts_at(form.cleaned_data["email"])
 
                     user = form.save(commit=False)
                     user.is_active = False
@@ -1816,6 +1808,27 @@ def awaiting_verification(user) -> bool:
 def unverified_account_for(email: str):
     """Return the account awaiting verification at this address, or None."""
     return unverified_accounts_at(email).order_by("pk").first()
+
+
+def delete_unverified_accounts_at(email: str) -> None:
+    """Delete the accounts that wait for the confirmation of this address. Call it in a transaction.
+
+    register and confirm_email_change call it before they give the address to an account.
+
+    The function locks the rows of the accounts first, and reads is_active again under the lock.
+    verify_email locks the same row before it activates the account. Without the lock, the delete
+    can read the id of an inactive account, wait for the activation, and then delete an account
+    whose owner verified it. The function locks only the rows of auth_user, in the order that
+    verify_email also uses.
+    """
+    candidates = list(unverified_accounts_at(email).values_list("pk", flat=True))
+    replaced = list(
+        get_user_model()
+        .objects.select_for_update()
+        .filter(pk__in=candidates, is_active=False)
+        .values_list("pk", flat=True)
+    )
+    get_user_model().objects.filter(pk__in=replaced).delete()
 
 
 @origin_only_referrer
@@ -1927,6 +1940,32 @@ def resend_verification(request):
     password reset either, because PasswordResetForm only considers active users. The address is
     also taken as far as registration is concerned, so the person cannot simply sign up again.
     """
+    if request.method == "POST":
+        # The view counts the request before it reads the address, like the password reset page.
+        # Each posted address writes one entry to the throttle cache. A full cache deletes a third
+        # of all its entries at random, and these include the other limits of the site.
+        attempts = count_in_window(
+            f"resendverification-attempt-{client_key(request)}", RESEND_VERIFICATION_WINDOW_SECONDS
+        )
+
+        if attempts > RESEND_VERIFICATION_WINDOW_LIMIT:
+            # The template shows the errors of the email field and no other message. The form has
+            # no side effect, so the view binds it only to show the message there.
+            blocked = ResendVerificationForm(request.POST)
+            blocked.is_valid()
+            blocked.add_error(
+                "email",
+                "Too many verification requests from this address. Wait 10 minutes, then try again.",
+            )
+            response = render(
+                request,
+                "registration/resend_verification.html",
+                {"form": blocked, "sent": False, "name": "Resend verification email"},
+                status=429,
+            )
+            response["Retry-After"] = str(int(RESEND_VERIFICATION_WINDOW_SECONDS))
+            return response
+
     sent = False
     form = ResendVerificationForm(request.POST or None)
 
@@ -1934,9 +1973,10 @@ def resend_verification(request):
         email = form.cleaned_data["email"]
 
         # One send per address per interval; without it this endpoint floods any inbox with an
-        # unverified account. The address is hashed because cache keys appear in filenames, and the
-        # throttle cache is used because an unauthenticated caller can create one key per address
-        # it posts -- "default" holds the queue signal and PDF locks behind a 300-entry cap.
+        # unverified account. The view hashes the address because cache keys appear in file names.
+        # The key goes to the throttle cache and not to "default", because "default" holds control
+        # state such as the queue-recalc counter. The limit per client address above bounds these
+        # keys.
         emailkey = hashlib.sha256(email.lower().encode()).hexdigest()
         may_send = take_send_permit(f"resendverification-{emailkey}", RESEND_VERIFICATION_INTERVAL_SECONDS)
 
@@ -2082,7 +2122,11 @@ def confirm_email_change(request, token: str):
         # The check cannot close the window on its own, though -- two people confirming the same
         # free address at once both pass it, and the loser's save() raises. Catching that turns the
         # race into the same answer the check gives, instead of a 500.
-        if not email_is_taken(new_email, exclude_user=user):
+        #
+        # An account that waits for the confirmation of the address does not count, as in
+        # RegistrationForm.clean_email. The link proves that this user has the mailbox, and the
+        # transaction below deletes such an account.
+        if not email_is_taken(new_email, exclude_user=user, ignore_unverified=True):
             changed = False
             try:
                 with transaction.atomic():
@@ -2102,6 +2146,9 @@ def confirm_email_change(request, token: str):
                         and revalidated[0].pk == locked.pk
                         and revalidated[1] == new_email
                     ):
+                        # before the save, because the unique index of the address refuses a
+                        # second account with it
+                        delete_unverified_accounts_at(new_email)
                         locked.email = new_email
                         locked.save(update_fields=["email"])
                         changed = True

@@ -48,11 +48,11 @@ TRUSTED_PROXY_COUNT = int(_proxycount_env)
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: don't run with debug turned on in production!
-# macOS means a development machine, but that is not the only kind, and sometimes a Mac needs to
-# simulate production: an explicit ATLASSERVER_DEBUG wins in both directions, and only when it is
-# unset does the platform decide. Without the override, a developer on Linux picks up the
-# production hardening below, where SECURE_SSL_REDIRECT makes runserver answer every request with
-# a 301 to a port serving no TLS.
+# macOS means a development machine. But a development machine can have a different system, and a
+# Mac must sometimes simulate production. Thus an explicit ATLASSERVER_DEBUG has priority in both
+# directions. The platform decides only when ATLASSERVER_DEBUG is not set. Without the override, a
+# developer on Linux gets the production hardening below. There, SECURE_SSL_REDIRECT makes
+# runserver answer each request with a 301 to a port that serves no TLS.
 _debug_env = os.environ.get("ATLASSERVER_DEBUG", "").strip().lower()
 if _debug_env and _debug_env not in {"1", "true", "yes", "0", "false", "no"}:
     # fail loudly rather than guess: a value like "on" silently selecting production mode would
@@ -117,9 +117,9 @@ INSTALLED_APPS = [
     "geoip2",
 ]
 
-# django.middleware.common.BrokenLinkEmailsMiddleware is deliberately absent: its "Broken link on"
-# reports are dominated by links to results that the retention sweep has since deleted, and by bots
-# probing for URLs this site never had. Note that it mails MANAGERS from the middleware itself
+# django.middleware.common.BrokenLinkEmailsMiddleware is deliberately absent: most of its "Broken
+# link on" reports are for links to results that the retention sweep has since deleted, or for bots
+# that probe for URLs this site never had. Note that it mails MANAGERS from the middleware itself
 # rather than through LOGGING below, so leaving it installed and filtering the log is not an option.
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
@@ -365,8 +365,8 @@ REST_FRAMEWORK = {
         "forcephottasks": "60/min",
         # Reads. Deliberately loose: the queue page polls the task list every 6 seconds, so a user
         # with several tabs open is legitimately in the tens per minute, and this only has to stop
-        # someone hammering it. Applied to GET/HEAD/OPTIONS, which used to bypass the throttle
-        # entirely -- see forcephot.throttles.
+        # a client that sends requests with no pause. The throttle applies this rate to GET, HEAD
+        # and OPTIONS; see forcephot.throttles.
         "forcephotread": "600/min",
         # Credential checks. The endpoint hands back a token that does not expire, so this bounds
         # password guessing; a legitimate client asks for a token once and then reuses it.

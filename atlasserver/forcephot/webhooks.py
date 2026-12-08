@@ -53,6 +53,12 @@ CALLBACK_RESOLVE_TIMEOUT_SECONDS = 5.0
 CALLBACK_RESOLVER_THREADS = 8
 _resolver_slots = threading.BoundedSemaphore(CALLBACK_RESOLVER_THREADS)
 
+# The resolves that may time out for one user in one window. Each timeout holds a worker for
+# CALLBACK_RESOLVE_TIMEOUT_SECONDS. Over the budget, the submission path refuses a callback_url
+# from that user with no resolve. See ForcePhotTaskSerializer.validate_callback_url.
+CALLBACK_RESOLVE_TIMEOUT_LIMIT = 3
+CALLBACK_RESOLVE_TIMEOUT_WINDOW_SECONDS = 600
+
 # The URLs the current submission has validated, or None outside one. A radeclist validates the
 # same URL once per row and once more for the list, 200 resolutions for one 100-line request; the
 # submission view opens a scope with callback_urls_validated_once(), and repeats within it are
@@ -63,6 +69,14 @@ _validated_urls: ContextVar[set[str] | None] = ContextVar("validated_callback_ur
 
 class CallbackUrlError(ValueError):
     """Raised when a callback URL is missing, malformed or points somewhere it must not."""
+
+
+class CallbackResolveTimeoutError(CallbackUrlError):
+    """The error for a hostname that the resolver does not answer within the timeout.
+
+    Only this error holds the request for the full timeout. The submission path counts it against
+    a budget of the user; see ForcePhotTaskSerializer.validate_callback_url.
+    """
 
 
 @contextlib.contextmanager
@@ -85,12 +99,14 @@ def resolve_within_timeout(hostname: str, port: int) -> list[t.Any]:
     failure: list[BaseException] = []
 
     # The slot is the thread's, not the caller's: an abandoned thread keeps it until the resolver
-    # answers or gives up, which is what bounds the number of them. A caller who cannot get a slot
-    # within the timeout is answered as a caller whose name cannot be resolved in time is.
+    # answers or gives up, which is what bounds the number of them. The caller does not wait for
+    # a slot. When all the slots are full, the caller gets at once the answer for a name that does
+    # not resolve in time. This error is a CallbackUrlError and not a CallbackResolveTimeoutError,
+    # because the threads of other users can hold the slots.
     # bound to the object the slot was taken from, so that a thread abandoned by its caller gives
     # the slot back to that semaphore and not to whatever the name refers to by then
     slots = _resolver_slots
-    if not slots.acquire(timeout=CALLBACK_RESOLVE_TIMEOUT_SECONDS):
+    if not slots.acquire(blocking=False):
         msg = f"callback_url hostname could not be resolved within {CALLBACK_RESOLVE_TIMEOUT_SECONDS:.0f} seconds"
         raise CallbackUrlError(msg)
 
@@ -113,7 +129,7 @@ def resolve_within_timeout(hostname: str, port: int) -> list[t.Any]:
 
     if thread.is_alive():
         msg = f"callback_url hostname could not be resolved within {CALLBACK_RESOLVE_TIMEOUT_SECONDS:.0f} seconds"
-        raise CallbackUrlError(msg)
+        raise CallbackResolveTimeoutError(msg)
 
     if failure:
         # Only the classes that describe the address itself become a rejection. Anything else is a

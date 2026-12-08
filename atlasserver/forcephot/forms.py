@@ -88,7 +88,9 @@ class EmailChangeForm(forms.Form):
         if "password" not in self.cleaned_data:
             return new_email
 
-        if email_is_taken(new_email, exclude_user=self.user):
+        # An account that waits for the confirmation of the address does not count, as in
+        # RegistrationForm.clean_email. views.confirm_email_change deletes such an account.
+        if email_is_taken(new_email, exclude_user=self.user, ignore_unverified=True):
             raise forms.ValidationError(self.error_messages["email_taken"], code="email_taken")
         return new_email
 
