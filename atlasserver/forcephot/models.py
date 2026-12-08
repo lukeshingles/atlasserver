@@ -461,7 +461,10 @@ class Task(models.Model):
         if self.finishtimestamp or self.queuepos_relative is None:
             return None
 
-        return self.queuepos_relative - minqueuepos
+        # Not below zero. The caller reads the front and the row in two statements, and each
+        # statement sees the newest commit. A renumbering between them makes the front larger
+        # than the position of this row.
+        return max(0, self.queuepos_relative - minqueuepos)
 
     @property
     def queuepos(self) -> int | None:

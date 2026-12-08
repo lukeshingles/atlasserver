@@ -2684,6 +2684,39 @@ class TaskListEtagTests(TestCase):
         )
         assert conditional.status_code == 304
 
+    def test_the_detail_body_is_as_new_as_its_etag(self) -> None:
+        """A finish that commits between the read of the row and the ETag must be in the body.
+
+        An older body with the newer ETag gets a 304 on each poll until the ETag changes again.
+        """
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0)
+        real_etag = views.get_tasklist_etag
+
+        def finish_then_etag(*args: t.Any, **kwargs: t.Any) -> str:
+            Task.objects.filter(id=task.id).update(finishtimestamp=timezone.now())
+            return real_etag(*args, **kwargs)
+
+        with mock.patch.object(views, "get_tasklist_etag", side_effect=finish_then_etag):
+            response = self.client.get(reverse("task-detail", args=[task.id]), HTTP_ACCEPT="application/json")
+
+        assert response.status_code == 200, response.status_code
+        assert response.json()["finishtimestamp"] is not None, "the body is older than its ETag"
+
+    def test_an_image_request_by_staff_invalidates_the_owners_etag(self) -> None:
+        # a staff user can request the images of the task of another user. The image request then
+        # belongs to the staff user, and the row of the parent shows it.
+        staff = User.objects.create_user(username="etagstaff", email="es@example.com", password=None, is_staff=True)
+        parent = Task.objects.create(user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        detailurl = reverse("task-detail", args=[parent.id])
+        listetag = self.get_list()["ETag"]
+        detailetag = self.client.get(detailurl, HTTP_ACCEPT="application/json")["ETag"]
+
+        Task.objects.create(user=staff, ra=1.0, dec=2.0, request_type="IMGZIP", parent_task=parent)
+
+        assert self.get_list(etag=listetag).status_code == 200
+        detail = self.client.get(detailurl, HTTP_ACCEPT="application/json", HTTP_IF_NONE_MATCH=detailetag)
+        assert detail.status_code == 200, detail.status_code
+
 
 class SiteOriginSettingTests(SimpleTestCase):
     """The links in security email are built from this, so an unset value is the exposure."""
@@ -3747,6 +3780,51 @@ class TaskResultsArePublicTests(TestCase):
                 with self.subTest(url=url):
                     assert self.client.get(url).status_code == 200, url
 
+    @staticmethod
+    @contextlib.contextmanager
+    def file_goes_after_check(target: Path, checks_before: int = 0) -> t.Generator[None]:
+        """Remove target just after the view checks it with is_file, as a delete at that time does.
+
+        checks_before is the number of checks of target that the view makes before the last one.
+        """
+        real_is_file = Path.is_file
+        seen = itertools.count()
+
+        def is_file(path: Path) -> bool:
+            found = real_is_file(path)
+            if path == target and next(seen) == checks_before:
+                target.unlink()
+            return found
+
+        with mock.patch.object(Path, "is_file", is_file):
+            yield
+
+    def test_a_file_deleted_after_the_check_is_not_a_server_error(self) -> None:
+        # the view checks the file and then opens it, and a delete of the task can come between
+        cases = [
+            ("taskresultdata", ".txt", 0, 404),
+            ("taskpdfplot", ".pdf", 1, 404),
+            # a data file that does not exist gives an empty plot, and not a 404
+            ("resultplotdatajs", ".txt", 0, 200),
+        ]
+        self.task.request_type = "FP"
+        self.task.save()
+        for urlname, suffix, checks_before, expected in cases:
+            with (
+                self.subTest(url=urlname),
+                tempfile.TemporaryDirectory() as tmpdir,
+                override_settings(STATIC_ROOT=tmpdir),
+            ):
+                self.write_result_files(tmpdir)
+                target = Path(tmpdir, self.task.localresultfileprefix()).with_suffix(suffix)
+                with self.file_goes_after_check(target, checks_before):
+                    response = self.client.get(reverse(urlname, args=[self.task.id]))
+
+                assert response.status_code == expected, response.status_code
+                assert not target.exists(), "the test did not remove the file"
+                if urlname == "resultplotdatajs":
+                    assert not response.content, response.content[:200]
+
 
 class ResultPlotDataColumnTests(TestCase):
     """A result file this view cannot read must give an empty plot, not a server error.
@@ -4038,6 +4116,36 @@ class RequestImagesTests(TestCase):
 
         parentreads = [q["sql"] for q in queries if "forcephot_task" in q["sql"] and f"= {parent.id}" in q["sql"]]
         assert any("FOR UPDATE" in sql for sql in parentreads), parentreads
+
+    def test_the_user_row_is_locked_before_the_count_of_image_requests(self) -> None:
+        # parallel requests for different parents each lock only their own parent. Without a lock
+        # on the user row, each of them counts the same image requests and passes the limit.
+        parent = Task.objects.create(user=self.user, ra=1.0, dec=2.0, request_type="FP", finishtimestamp=timezone.now())
+        self.client.force_login(self.user)
+        locked: list[type[models.Model]] = []
+        real_select_for_update = models.QuerySet.select_for_update
+
+        def record(queryset: models.QuerySet, *args: t.Any, **kwargs: t.Any) -> models.QuerySet:
+            locked.append(queryset.model)
+            return real_select_for_update(queryset, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
+            prefix = Path(tmpdir, parent.localresultfileprefix())
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            prefix.with_suffix(".txt").write_text("observations")
+
+            with (
+                mock.patch.object(models.QuerySet, "select_for_update", record),
+                CaptureQueriesContext(connection) as queries,
+            ):
+                response = self.client.post(reverse("requestimages", args=[parent.id]))
+
+        assert response.status_code == 302, response.status_code
+        assert User in locked, locked
+        if connection.features.has_select_for_update:
+            assert any("FOR UPDATE" in q["sql"] and "auth_user" in q["sql"] for q in queries), [
+                q["sql"] for q in queries
+            ]
 
     def test_a_queued_request_without_its_own_input_gets_a_copy_before_the_parent_goes(self) -> None:
         # an image request from before requests had their own copy reads the parent's file when
@@ -4756,6 +4864,61 @@ class TaskCreateLimitTests(TestCase):
 
         assert response.status_code == 400, response.status_code
         assert Task.objects.filter(user_id=self.user.pk).count() == MAX_USER_TASKS
+
+    def test_the_limit_is_counted_again_before_the_insert(self) -> None:
+        """Parallel submissions each pass the first count, and together they go past the limit.
+
+        The tasks that the mock adds are the tasks of a parallel submission that commits after the
+        first count of this submission.
+        """
+        self.client.force_login(self.user)
+
+        def parallel_submission(_request: t.Any) -> dict[str, str | None]:
+            Task.objects.bulk_create([Task(user=self.user, ra=1.0, dec=2.0) for _ in range(2)])
+            return {}
+
+        with (
+            mock.patch.object(views, "MAX_USER_TASKS", 2),
+            mock.patch.object(views, "client_location_fields", side_effect=parallel_submission),
+        ):
+            response = self.client.post(
+                reverse("task-list"),
+                data=json.dumps({"ra": 10.0, "dec": 20.0}),
+                content_type="application/json",
+                HTTP_ACCEPT="application/json",
+            )
+
+        assert response.status_code == 400, response.status_code
+        assert "too many unfinished tasks" in json.dumps(response.json()), response.json()
+        assert Task.objects.filter(user_id=self.user.pk).count() == 2
+
+    def test_the_second_count_is_under_a_lock_on_the_user_row(self) -> None:
+        # without the lock, two parallel submissions each count before the insert of the other
+        self.client.force_login(self.user)
+        locked: list[type[models.Model]] = []
+        real_select_for_update = models.QuerySet.select_for_update
+
+        def record(queryset: models.QuerySet, *args: t.Any, **kwargs: t.Any) -> models.QuerySet:
+            locked.append(queryset.model)
+            return real_select_for_update(queryset, *args, **kwargs)
+
+        with (
+            mock.patch.object(models.QuerySet, "select_for_update", record),
+            CaptureQueriesContext(connection) as queries,
+        ):
+            response = self.client.post(
+                reverse("task-list"),
+                data=json.dumps({"ra": 10.0, "dec": 20.0}),
+                content_type="application/json",
+                HTTP_ACCEPT="application/json",
+            )
+
+        assert response.status_code == 201, response.status_code
+        assert User in locked, locked
+        if connection.features.has_select_for_update:
+            assert any("FOR UPDATE" in q["sql"] and "auth_user" in q["sql"] for q in queries), [
+                q["sql"] for q in queries
+            ]
 
 
 class TaskCreateAtomicityTests(TestCase):
@@ -6944,6 +7107,41 @@ class QueuePositionsEndpointTests(TestCase):
 
         assert list(data["queuepositions"]) == [str(queued.id)]
 
+    def test_a_renumbering_between_two_reads_gives_no_negative_position(self) -> None:
+        """MariaDB reads each statement of a READ COMMITTED transaction from a new snapshot.
+
+        A renumbering can thus commit after a read of the offset and before the read of the
+        positions. The mock commits such a renumbering: the task moves in front of the old front.
+        """
+        mine = Task.objects.create(user=self.user, ra=1.0, dec=2.0, queuepos_relative=6)
+        Task.objects.create(user=self.other, ra=1.0, dec=2.0, queuepos_relative=5)
+        self.client.force_login(self.user)
+        real_min = Task.min_queuepos_relative
+
+        def renumber_after_the_read() -> int:
+            offset = real_min()
+            Task.objects.filter(id=mine.id).update(queuepos_relative=4)
+            return offset
+
+        with mock.patch.object(Task, "min_queuepos_relative", side_effect=renumber_after_the_read):
+            data = self.client.get(reverse("queuepositions")).json()
+
+        position = data["queuepositions"][str(mine.id)]
+        assert position >= 0, data
+        # the offset and the position come from one snapshot
+        assert position + data["queueoffset"] == Task.objects.get(id=mine.id).queuepos_relative, data
+
+    def test_a_front_that_is_newer_than_the_row_gives_position_zero(self) -> None:
+        """The task list reads the front of the queue and the rows in two statements.
+
+        A renumbering between them makes the front larger than the position of a row.
+        """
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0, queuepos_relative=4)
+
+        assert task.queuepos_from(5) == 0
+        assert task.queuepos_from(4) == 0
+        assert task.queuepos_from(1) == 3
+
     def test_is_cheaper_than_the_task_list(self) -> None:
         for _ in range(6):
             Task.objects.create(user=self.user, ra=1.0, dec=2.0)
@@ -8948,6 +9146,43 @@ class ProcessTimeoutTests(TestCase):
         msg = "the process handle is still open, so the child was never reaped"
         raise AssertionError(msg)
 
+    def test_a_process_that_dies_reports_neither_success_nor_a_timeout(self) -> None:
+        # a child that a signal or an error ends can leave a truncated PDF, or no PDF from a good
+        # data file. Neither of them is a result of the data file.
+        assert misc.run_process_with_timeout(Process(target=os._exit, args=(1,)), timeout=30.0) is None
+
+    def test_a_plotter_error_leaves_no_output_file(self) -> None:
+        # the plotter can raise after it wrote a part of the PDF, and that part must not go public
+        from atlasserver import plot_atlas_fp
+
+        def partial_plot(outputpath: Path, error: Exception) -> mock.Mock:
+            def plot() -> None:
+                outputpath.write_bytes(b"%PDF-1.4 truncated")
+                raise error
+
+            return mock.Mock(plot=plot)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            outputpath = Path(tmpdir, "job00001.pdf")
+
+            with mock.patch.object(
+                plot_atlas_fp, "plotter", side_effect=lambda **_kwargs: partial_plot(outputpath, ValueError("no rows"))
+            ):
+                misc.make_pdf_plot_worker(Path(tmpdir, "job00001.txt"), 1, outputpath)
+            assert not outputpath.exists(), "the part of the PDF stayed after a plotter error"
+
+            # a full disk is not a property of the data file, so the child must not exit with 0
+            raised = False
+            with mock.patch.object(
+                plot_atlas_fp, "plotter", side_effect=lambda **_kwargs: partial_plot(outputpath, OSError("disk"))
+            ):
+                try:
+                    misc.make_pdf_plot_worker(Path(tmpdir, "job00001.txt"), 1, outputpath)
+                except OSError:
+                    raised = True
+            assert raised, "the worker hid an OSError, so the child exits with 0"
+            assert not outputpath.exists(), "the part of the PDF stayed after an OSError"
+
 
 def matplotlib_accepts(path: Path) -> bool:
     """Whether matplotlib would infer a usable format from this filename.
@@ -9090,6 +9325,70 @@ class PdfPlotViewTests(TestCase):
             self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
         assert len(renders) == 2, renders
+
+    def test_an_empty_render_is_not_published(self) -> None:
+        # the web server serves a zero-byte PDF at the public path for ever, and no request renders it again
+        def render_empty(**kwargs: t.Any) -> bool:
+            kwargs["outputpath"].touch()
+            return True
+
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_empty):
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+            assert not pdfpath.exists(), "the view published the empty render"
+            leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
+
+        assert response.status_code == 404, response.status_code
+        assert not leftovers, leftovers
+
+    def test_a_render_that_died_publishes_nothing_and_waits_only_a_short_time(self) -> None:
+        """A child that a signal ended (for example the OOM killer) says nothing about the data file.
+
+        The 24-hour record of a failed render would then refuse a good data file for a day. No
+        record at all would start a new render on each anonymous request.
+        """
+
+        def render_and_die(**kwargs: t.Any) -> None:
+            kwargs["outputpath"].write_bytes(b"%PDF-1.4 truncated")
+
+        cache = caches["taskderived"]
+        with (
+            self.result_file(),
+            mock.patch.object(views, "make_pdf_plot", side_effect=render_and_die),
+            mock.patch.object(cache, "set", wraps=cache.set) as cacheset,
+            self.assertLogs("atlasserver", level="WARNING") as logs,
+        ):
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+            assert not pdfpath.exists(), "the view published the render of a child that died"
+
+        assert response.status_code == 404, response.status_code
+        cacheset.assert_called_once_with(
+            misc.pdfplot_failed_cachekey(self.task.id), True, timeout=views.PDF_PLOT_DIED_SECONDS
+        )
+        assert views.PDF_PLOT_DIED_SECONDS < views.PDF_PLOT_FAILURE_SECONDS
+        assert any("died" in line for line in logs.output), logs.output
+
+    def test_a_task_deleted_during_the_render_gets_no_pdf(self) -> None:
+        """Task.delete removes the files before the render ends, and the web server serves results without Django.
+
+        A rename after the delete would publish the plot of a deleted task at its static path.
+        """
+
+        def render_then_delete(**kwargs: t.Any) -> bool:
+            kwargs["outputpath"].write_bytes(b"%PDF-1.4 complete")
+            Task.objects.get(id=self.task.id).delete()
+            return True
+
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_then_delete):
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+            assert not pdfpath.exists(), "the view published the plot of a deleted task"
+            leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
+
+        assert response.status_code == 404, response.status_code
+        assert not leftovers, leftovers
+        assert not caches["taskderived"].get(misc.pdfplot_failed_cachekey(self.task.id))
 
     def test_a_stack_request_gets_no_render_and_no_plot_url(self) -> None:
         # the data file of a stack request is the output of the stack script, not a light curve
@@ -11552,9 +11851,10 @@ class RequestCostTests(TestCase):
                 offsets = [q["sql"] for q in queries if "MIN(" in q["sql"].upper() and "queuepos_relative" in q["sql"]]
                 assert len(offsets) == 1, f"{len(offsets)} queue-offset aggregates for one request"
 
-    def test_a_submission_counts_the_queued_tasks_once(self) -> None:
-        # create() counts them for its limit and perform_create needed the same count for
-        # userqueuedtasks_on_submit; the count is made once and handed over
+    def test_a_submission_counts_the_queued_tasks_twice(self) -> None:
+        # create() counts them for its limit before the validation, with no lock. perform_create
+        # counts them again under the lock on the user row, because parallel submissions each
+        # pass the first count. The second count also gives userqueuedtasks_on_submit.
         with CaptureQueriesContext(connection) as queries:
             response = self.client.post(
                 reverse("task-list"),
@@ -11566,7 +11866,7 @@ class RequestCostTests(TestCase):
         assert response.status_code == 201, response.content
         # the count of the unfinished tasks, which filters on finishtimestamp
         counts = [q["sql"] for q in queries if "COUNT(" in q["sql"].upper() and "finishtimestamp" in q["sql"]]
-        assert len(counts) == 1, f"the user's unfinished tasks were counted {len(counts)} times"
+        assert len(counts) == 2, f"the user's unfinished tasks were counted {len(counts)} times"
         assert Task.objects.get(user=self.user).userqueuedtasks_on_submit == 0
 
     def test_image_links_are_looked_up_for_the_rows_that_can_have_them(self) -> None:
@@ -11944,6 +12244,36 @@ class UserDeletionReclaimsFilesTests(TestCase):
             assert not pdffile.exists(), "the plot outlived its account"
 
         assert not Task.objects.filter(id=task.id).exists()
+
+    def test_the_task_rows_are_locked_before_the_files_go(self) -> None:
+        # a PDF render publishes its file only while the row of its task is live, under a lock on
+        # that row. Without the same lock here, the render can publish after the files went.
+        user = User.objects.create_user(username="lockleaver", email="ll@example.com", password=None)
+        other = User.objects.create_user(username="lockother", email="lo@example.com", password=None)
+        task = Task.objects.create(user=user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        child = Task.objects.create(user=other, ra=1.0, dec=2.0, request_type="IMGZIP", parent_task=task)
+        events: list[str] = []
+        real_select_for_update = models.QuerySet.select_for_update
+
+        def record(queryset: models.QuerySet, *args: t.Any, **kwargs: t.Any) -> models.QuerySet:
+            events.append(queryset.model.__name__)
+            return real_select_for_update(queryset, *args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            override_settings(STATIC_ROOT=tmpdir),
+            mock.patch.object(models.QuerySet, "select_for_update", record),
+            mock.patch.object(Task, "delete_result_files", autospec=True) as deletefiles,
+            CaptureQueriesContext(connection) as queries,
+        ):
+            deletefiles.side_effect = lambda *_args, **_kwargs: events.append("files")
+            user.delete()
+
+        assert "Task" in events, events
+        assert events.index("Task") < events.index("files"), events
+        if connection.features.has_select_for_update:
+            lockedsql = [q["sql"] for q in queries if "FOR UPDATE" in q["sql"] and "forcephot_task" in q["sql"]]
+            assert any(str(task.id) in sql and str(child.id) in sql for sql in lockedsql), lockedsql
 
 
 class FluxAxisLimitsTests(SimpleTestCase):

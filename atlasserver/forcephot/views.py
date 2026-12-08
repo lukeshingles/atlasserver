@@ -38,6 +38,7 @@ from django.db import OperationalError
 from django.db import transaction
 from django.db.models import Count
 from django.db.models import Max
+from django.db.models import Subquery
 from django.db.models import Sum
 from django.db.models.functions import Trunc
 from django.http import FileResponse
@@ -172,6 +173,10 @@ PDF_PLOT_RENDER_SLOTS: t.Final = 2
 # not permanent, so that a change to plot_atlas_fp gets a new render in a maximum of one day.
 PDF_PLOT_FAILURE_SECONDS: t.Final = 60 * 60 * 24
 
+# How long a render whose child process died stops a new render of the same task. The cause is
+# usually not the data file, for example a lack of memory or a full disk. Thus the time is short.
+PDF_PLOT_DIED_SECONDS: t.Final = 60 * 5
+
 logger = logging.getLogger(__name__)
 
 # MySQL error 1213: InnoDB rolls the transaction back to break a deadlock. MySQL tells the client
@@ -282,13 +287,19 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
     # none of the other timestamps, and the count covers deletions, which move no timestamp at all.
     # calculate_queue_positions() writes task_modified_datetime explicitly for the same reason: it
     # renumbers with a queryset .update(), which does not trigger auto_now.
-    usertasks = Task.objects.filter(user_id=user_id).aggregate(
+    aggregates = (
         Count("id"),
         Max("timestamp"),
         Max("starttimestamp"),
         Max("finishtimestamp"),
         Max("task_modified_datetime"),
     )
+    usertasks = Task.objects.filter(user_id=user_id).aggregate(*aggregates)
+    # A staff user can request the images of a task of this user. The image request belongs to the
+    # staff user, and the row of its parent on this user's pages shows it. A second aggregate, and
+    # not an OR in the first one: an OR across the join to the parent can stop MariaDB from using
+    # an index, and each poll then reads the whole table.
+    childtasks = Task.objects.filter(parent_task__user_id=user_id).exclude(user_id=user_id).aggregate(*aggregates)
 
     return entity_tag(
         request.accepted_renderer.format,
@@ -300,16 +311,17 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
         usertasks["starttimestamp__max"],
         usertasks["finishtimestamp__max"],
         usertasks["task_modified_datetime__max"],
+        *childtasks.values(),
         # the queue position rendered for a task is relative to the front of the global queue.
         # The caller has made the offset already, for the serializer, and passes it here.
         min_queuepos_relative,
     )
 
 
-# the URLs the queue page polls (api_url_base and friends) are built inside tasklist-react.html
-# from {% url %} and the request, not passed in as view context: every action of the viewset can
-# render that template (a plain browser-form POST receives it via the 201 response), and an action
-# that forgot to supply them produced a page that polled fetch('') against itself
+# tasklist-react.html builds the URLs that the queue page polls (api_url_base and friends) from
+# {% url %} and the request. The view context does not supply them. Every action of the viewset can
+# render that template: a plain browser-form POST receives it in the 201 response. An action that
+# did not supply the URLs gave a page that polled fetch('') against itself.
 
 
 def cached_by_file_stat[T](cache: dict[Path, tuple[float, int, T]], path: Path, build: Callable[[Path], T]) -> T:
@@ -497,21 +509,26 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
                 newtaskcount = 1
                 serializer = self.get_serializer(data=request.data)
 
-            if usertaskcount + newtaskcount > MAX_USER_TASKS:
-                msg = (
-                    f"ERROR: You have too many unfinished tasks ({usertaskcount} unfinished"
-                    f" + {newtaskcount} requested > {MAX_USER_TASKS})."
-                )
-                raise serializers.ValidationError({"non_field_errors": msg})
+            self.check_task_limit(usertaskcount, newtaskcount)
             serializer.is_valid(raise_exception=True)
 
-        self.perform_create(serializer, usertaskcount=usertaskcount)
+        self.perform_create(serializer, newtaskcount=newtaskcount)
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
+    @staticmethod
+    def check_task_limit(usertaskcount: int, newtaskcount: int) -> None:
+        """Refuse a submission that takes the unfinished tasks of the user past MAX_USER_TASKS."""
+        if usertaskcount + newtaskcount > MAX_USER_TASKS:
+            msg = (
+                f"ERROR: You have too many unfinished tasks ({usertaskcount} unfinished"
+                f" + {newtaskcount} requested > {MAX_USER_TASKS})."
+            )
+            raise serializers.ValidationError({"non_field_errors": msg})
+
     @override
-    def perform_create(self, serializer: BaseSerializer[Task], usertaskcount: int) -> None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
-        """Create new task(s). create() passes the count of unfinished tasks that it made for its limit."""
+    def perform_create(self, serializer: BaseSerializer[Task], newtaskcount: int) -> None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+        """Create new task(s). create() passes the number of tasks in the submission."""
         extra_fields: dict[str, Any] = {
             "user": self.request.user,
             "timestamp": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
@@ -524,6 +541,13 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         # its own with queuepos_relative NULL, and a reader between the two writes gets a task
         # that has no place in the queue; see next_queuepos_relative().
         with transaction.atomic():
+            # The count of create() has no lock, and parallel submissions of one user each pass
+            # it. The lock on the user row puts these submissions in a sequence, and each one
+            # counts again before its insert.
+            get_user_model().objects.select_for_update().filter(pk=self.request.user.pk).first()
+            usertaskcount = Task.queued().filter(user_id=self.request.user.pk).count()
+            self.check_task_limit(usertaskcount, newtaskcount)
+
             serializer.save(**extra_fields)
 
             # take the ids from the saved objects rather than serializer.data: accessing .data here
@@ -534,7 +558,7 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
             newtasks: list[Task] = list(created) if isinstance(created, list) else ([created] if created else [])
 
             # Provisional positions at the back of the queue. The real ordering is a fair share
-            # between the users and is assigned by the task runner; this only stops a task submitted
+            # between the users, and the task runner assigns it; this only stops a task submitted
             # between two renumberings from showing no position at all, and costs one aggregate
             # for the whole batch.
             nextqueuepos = next_queuepos_relative()
@@ -648,6 +672,10 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         if (notmodified := get_conditional_response(request, etag=etag)) is not None:
             return notmodified
 
+        # The row again, after the aggregates of the ETag. A write that commits between the first
+        # read and the ETag is then in the body too. An older body with the newer ETag gets a 304
+        # on each poll until the ETag changes again.
+        instance = self.get_object()
         serializer = self.get_serializer(instance, context=self.serializer_context(queueoffset))
         return Response(serializer.data, headers={"ETag": etag})
 
@@ -699,6 +727,10 @@ class RequestImages(APIView):
                     {"non_field_errors": "An image request for this task is already queued."}, status=409
                 )
 
+            # The lock on the parent does not stop parallel requests for different parents. The lock
+            # on the user row puts them in a sequence, and each one counts the requests of the others.
+            # The order of the locks (task row, then user row) is the order of the delete of an account.
+            get_user_model().objects.select_for_update().filter(pk=request.user.pk).first()
             userimziptaskcount = Task.live().filter(user_id=request.user.pk, request_type="IMGZIP").count()
             if userimziptaskcount >= MAX_USER_IMGZIP_TASKS:
                 msg = (
@@ -1042,7 +1074,7 @@ def statsusagechart(request):
         # Through update() rather than as a keyword of vbar() or an assignment on the glyph.
         # bokeh's own signature for vbar() does not name border_radius, and its type stub gives the
         # glyph's border_radius the type of the property that holds it rather than the type of a
-        # value for it, so both spellings are rejected by a type checker.
+        # value for it, so a type checker rejects both spellings.
         cap.glyph.update(border_radius=radius)
 
         # one hover per half, so a day reports the counts of the half the pointer is over. The cap
@@ -1298,16 +1330,27 @@ class QueuePositions(APIView):
         summary="The queue positions of the caller's unfinished tasks",
     )
     def get(self, request):
-        # One transaction for the two reads. The task runner can renumber the queue between them.
-        # MariaDB reads all the queries of a transaction from one snapshot, and thus the offset
-        # and the positions describe the same queue. The block only reads, and thus it needs no
-        # savepoint in a transaction that is already open.
-        with transaction.atomic(savepoint=False):
-            queueoffset = Task.min_queuepos_relative()
-            # the same set the offset was measured against, so the subtraction below cannot drift
-            owntasks = list(
-                Task.queued().filter(user_id=request.user.pk).values_list("id", "queuepos_relative", "request_type")
-            )
+        # One statement for the offset and the positions. The task runner can renumber the queue
+        # between two statements. Django uses READ COMMITTED on MariaDB, and each statement then
+        # reads from a new snapshot, also inside one transaction. Two statements can thus give a
+        # position before the offset, and the queue page then shows "-1 ahead".
+        # The subquery gives the lowest position of the set that Task.min_queuepos_relative reads.
+        queuefront = (
+            Task.queued()
+            .filter(queuepos_relative__isnull=False)
+            .order_by("queuepos_relative")
+            .values("queuepos_relative")[:1]
+        )
+        rows = list(
+            Task.queued()
+            .filter(user_id=request.user.pk)
+            .annotate(front=Subquery(queuefront))
+            .values_list("id", "queuepos_relative", "request_type", "front")
+        )
+        owntasks = [(taskid, queuepos, requesttype) for taskid, queuepos, requesttype, _ in rows]
+        # With no own task, the answer has no position. A separate read of the offset is then
+        # correct. The front is NULL when no task has a position, and the offset is then 0.
+        queueoffset = (rows[0][3] or 0) if rows else Task.min_queuepos_relative()
 
         # A task that has started has no position while it is in a slot, and while it waits for a
         # new attempt after a failed attempt; see forcephot.queue.calculate_queue_positions. The
@@ -2276,6 +2319,10 @@ def resultplotdatajs(request, taskid):
                 # a diagnostic line mixed into the output) fails the dtype=float conversion with
                 # a plain ValueError
                 dfforcedphot = None
+            except FileNotFoundError:
+                # A delete of the task can remove the file after the check above. The answer is
+                # then the same as for a file that does not exist: an empty plot.
+                dfforcedphot = None
             else:
                 # A file that is well formed but has no column this view reads is treated the same
                 # way as one that does not parse: an empty plot rather than a server error. This
@@ -2433,10 +2480,21 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
             renderpath = pdfpath.with_name(f"{pdfpath.stem}.{os.getpid()}.{uuid.uuid4().hex}.partial{pdfpath.suffix}")
 
             try:
+                # True: the child exited with code 0. False: the time limit killed it. None: it died.
                 completed = make_pdf_plot(taskid=taskid, localresultfile=resultfilepath, outputpath=renderpath)
 
-                if completed and renderpath.is_file():
-                    renderpath.replace(pdfpath)
+                if completed is None:
+                    # A signal or an error ended the child, and the file can be a part of a PDF.
+                    # The cause is usually not the data file, so the record of the failure is short.
+                    logger.warning("PDF plot generation for task %d died before it completed", taskid)
+                    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), True, timeout=PDF_PLOT_DIED_SECONDS)
+                elif completed and renderpath.is_file() and renderpath.stat().st_size > 0:
+                    # The lock on the row orders this rename with Task.delete, remove_old_tasks and
+                    # the delete of an account: each of them locks the row before it removes the
+                    # files. Thus a task that goes during the render gets no PDF after its files went.
+                    with transaction.atomic():
+                        if list(Task.live().select_for_update().filter(id=taskid).values_list("id", flat=True)):
+                            renderpath.replace(pdfpath)
                 elif completed:
                     # The render ended and made no file, for example because the plotter refused
                     # each row. The same file gives the same result, so the next request does not
@@ -2445,7 +2503,7 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
             finally:
                 renderpath.unlink(missing_ok=True)
 
-            if not completed:
+            if completed is False:
                 logger.warning("PDF plot generation for task %d exceeded its time limit and was killed", taskid)
                 return _pdfplot_unavailable()
 
@@ -2479,7 +2537,9 @@ def taskpdfplot(request, taskid):
             return refusal
 
         if pdfpath.is_file():
-            return FileResponse(pdfpath.open("rb"))
+            # a delete of the task can remove the file after the check
+            with contextlib.suppress(FileNotFoundError):
+                return FileResponse(pdfpath.open("rb"))
 
     return HttpResponseNotFound("ERROR: Could not generate PDF plot (perhaps a lack of data points?)")
 
@@ -2505,7 +2565,9 @@ def _taskresultfile_response(
         resultfilepath = Path(settings.STATIC_ROOT, resultfile)
 
         if resultfilepath.is_file():
-            return FileResponse(resultfilepath.open("rb"))
+            # a delete of the task can remove the file after the check
+            with contextlib.suppress(FileNotFoundError):
+                return FileResponse(resultfilepath.open("rb"))
 
     return HttpResponseNotFound("Page not found")
 

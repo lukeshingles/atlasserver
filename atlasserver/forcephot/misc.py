@@ -1,4 +1,3 @@
-import contextlib
 import multiprocessing
 import typing as t
 from pathlib import Path
@@ -174,7 +173,8 @@ def make_pdf_plot_worker(localresultfile: Path, taskid: int, outputpath: Path) -
 
     # plot_atlas_fp is vendored third-party code run against a user-supplied file: anything it
     # raises has to become a failed render, not a failed request. The caller then finds no file.
-    with contextlib.suppress(Exception):
+    # The plotter can raise after it wrote a part of the file, so the part goes too.
+    try:
         plot_atlas_fp.plotter(
             log=fundamentals.logs.emptyLogger(),
             resultFilePaths=[Path(localresultfile)],
@@ -182,10 +182,21 @@ def make_pdf_plot_worker(localresultfile: Path, taskid: int, outputpath: Path) -
             objectName=f"Task {taskid}",
             plotType="pdf",
         ).plot()
+    except OSError:
+        # For example a full disk. The data file is not the cause, so the child exits with an
+        # error code, and the caller does not record the data file as one that gives no plot.
+        outputpath.unlink(missing_ok=True)
+        raise
+    except Exception:  # noqa: BLE001
+        outputpath.unlink(missing_ok=True)
 
 
-def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool:
-    """Start `proc` and wait for it, killing it if it overruns. Return False if it was killed."""
+def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool | None:
+    """Start `proc` and wait for it, killing it if it overruns.
+
+    Return True if it exited with code 0, and False if this function killed it at its time limit.
+    Return None if it ended in a different way, for example with an error code or by a signal.
+    """
     proc.start()
     proc.join(timeout)
 
@@ -199,12 +210,19 @@ def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool:
             proc.kill()
             proc.join()
 
+    # before close(), which makes the handle unusable
+    exitcode = proc.exitcode
     proc.close()
-    return not timed_out
+    if timed_out:
+        return False
+
+    return True if exitcode == 0 else None
 
 
-def make_pdf_plot(*args, timeout: float = PDF_PLOT_TIMEOUT_SECONDS, **kwargs) -> bool:
-    """Render a task's PDF plot in a child process. Return False if it was killed for exceeding `timeout`.
+def make_pdf_plot(*args, timeout: float = PDF_PLOT_TIMEOUT_SECONDS, **kwargs) -> bool | None:
+    """Render a task's PDF plot in a child process. Give the result of run_process_with_timeout.
+
+    False is a child that run_process_with_timeout killed after `timeout`, and None is a child that died.
 
     matplotlib has to run in its own process or it crashes the caller, and that process is also the
     only place a time limit can be imposed: plot_atlas_fp is third-party code run against a

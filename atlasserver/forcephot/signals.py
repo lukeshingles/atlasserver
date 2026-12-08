@@ -45,12 +45,20 @@ def reclaim_task_files(sender: t.Any, instance: t.Any, **kwargs: t.Any) -> None:
     the results without Django. The image requests that other users made from this account's tasks
     go with them too, by cascade, so their files are reclaimed here as well.
     """
+    # This function locks the rows before any file goes, as Task.delete does. A PDF render
+    # publishes its file only for a live row that it locked, so it cannot publish after the files
+    # went. This runs inside the transaction of the collector, which holds the locks until the commit.
+    # The lock is on the primary key in the order of the ids, for the reason that
+    # forcephot.queue.calculate_queue_positions gives: a locking read through a different index
+    # can deadlock with Task.delete.
+    goingids = set(Task.objects.filter(Q(user=instance) | Q(parent_task__user=instance)).values_list("id", flat=True))
+    list(Task.objects.select_for_update().filter(id__in=sorted(goingids)).order_by("id").values_list("id", flat=True))
+
     going = (
-        Task.objects.filter(Q(user=instance) | Q(parent_task__user=instance))
+        Task.objects.filter(id__in=goingids)
         .select_related("parent_task")
         .prefetch_related(Task.prefetch_imagerequests())
     )
-    goingids = {task.id for task in going}
     for task in going:
         task.delete_result_files(going=goingids)
         task.forget_derived_cache()
