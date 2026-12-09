@@ -220,12 +220,7 @@ class Task(models.Model):
         user = self.user
         targetstr = " " + self.describe_target()
 
-        if self.finishtimestamp:
-            status = "finished"
-        elif self.starttimestamp:
-            status = "running"
-        else:
-            status = "queued"
+        status = self.status()
 
         strtask = (
             f"Task {self.id:d}: {self.timestamp:%Y-%m-%d %H:%M:%S %Z} {user.username} ({user.email})"
@@ -260,6 +255,21 @@ class Task(models.Model):
             self.mpc_name = self.mpc_name.strip(MPC_NAME_WHITESPACE)
 
         super().save(*args, **kwargs)
+
+    def status(self) -> str:
+        """Return the state of the task in one word: "finished", "running", or "queued".
+
+        The start time does not tell if a task runs. A task keeps the start time of its last
+        attempt while it waits for a new attempt; see taskrunner.main.record_attempt_end.
+
+        The marker attempt_open tells that an attempt has no record of its end. A stop of the
+        task runner leaves the marker on the tasks in its slots. Thus "running" is also the state
+        of such a task until the next task runner makes the record; see
+        taskrunner.main.open_attempts.
+        """
+        if self.finishtimestamp:
+            return "finished"
+        return "running" if self.attempt_open else "queued"
 
     def describe_target(self) -> str:
         """Return the target of this task as one short string, for logs and mail.
