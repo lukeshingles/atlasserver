@@ -732,6 +732,74 @@ describe('TaskPage', () => {
         }
     });
 
+    test('a request that never ends is stopped at the limit and reported as a connection error', async () => {
+        /*
+         * fetch() has no time limit of its own. While a request is in flight, the poll starts no
+         * other request. Thus a request that never ends stops the list for ever, and the page
+         * shows no error.
+         */
+        mock.timers.enable({ apis: ['setInterval', 'Date'] });
+        let aborted = false;
+        // a request that ends only when its signal aborts it
+        const neverends = (call, init) => new Promise((resolve, reject) => {
+            init.signal?.addEventListener('abort', () => {
+                aborted = true;
+                reject(new Error('aborted'));
+            });
+        });
+        // the positions name task 1, so that the positions poll starts no task list request
+        const handle = stubScriptedList([() => answer(listpage('commentfirst')), neverends], { positions: { 1: 0 } });
+
+        try {
+            const rendered = await mountPage();
+            await tick();   // the poll starts the request that never ends
+            assert.equal(handle.listcalls, 2);
+
+            for (let ticks = 0; ticks < 4; ticks++) {
+                await tick();
+            }
+            assert.equal(handle.listcalls, 2, 'the poll did not wait for the request in flight');
+            assert.doesNotMatch(rendered.container.textContent, /Connection error/);
+
+            await tick();   // 30 seconds after the start of the request
+            assert.ok(aborted, 'the request in flight was not aborted');
+            assert.equal(handle.listcalls, 3, 'the poll did not start a new request after the limit');
+            assert.match(rendered.container.textContent, /Connection error/);
+        } finally {
+            mock.timers.reset();
+        }
+    });
+
+    test('a signed-out viewer of a task that was deleted stays on the page', async () => {
+        /*
+         * The list answers 403 to a viewer who is not signed in. Thus a move to the list sends the
+         * viewer of a shared task link to the login page.
+         */
+        global.user_id = -1;
+        window.history.replaceState({}, '', 'http://testserver/queue/1/');
+        mock.timers.enable({ apis: ['setInterval'] });
+        const handle = stubScriptedList([
+            () => answer(task(1, { comment: 'commentshared' })),
+            () => answer(null, { status: 404 }),
+            () => answer(null, { status: 403 }),
+        ]);
+
+        try {
+            const rendered = await mountPage();
+            assert.match(rendered.container.textContent, /commentshared/);
+
+            await tick();   // the owner deleted the task, so the poll gets 404
+
+            assert.equal(window.location.href, 'http://testserver/queue/1/');
+            assert.equal(handle.listcalls, 2, 'the page asked for the list');
+            assert.doesNotMatch(rendered.container.textContent, /session has ended/);
+            assert.doesNotMatch(rendered.container.textContent, /commentshared/);
+            assert.match(rendered.container.textContent, /This task no longer exists/);
+        } finally {
+            mock.timers.reset();
+        }
+    });
+
     test('a discarded response does not leave its ETag behind', async () => {
         /*
          * The tag and the body describe one page, so they have to move together. The tag was
@@ -1315,6 +1383,7 @@ describe('TaskPage', () => {
             return firstpage(url);
         };
 
+        const historylength = window.history.length;
         const rendered = await render(ReactDOM, React, React.createElement(TaskPage));
         mounted.push(rendered.root);
         await flush(200);
@@ -1322,6 +1391,9 @@ describe('TaskPage', () => {
         assert.doesNotMatch(window.location.href, /cursor=/);
         assert.ok(requested.some((url) => url.includes('cursor=gone')), requested);
         assert.deepEqual(rowIds(rendered.container), ['task-1']);
+        // The first page replaces the entry of the empty page. A new entry makes Back return to
+        // the empty page, which then moves to the first page again.
+        assert.equal(window.history.length, historylength, 'the move to the first page added a history entry');
     });
 
     test('the queue is still polled when every row on screen has finished', async () => {

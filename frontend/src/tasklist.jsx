@@ -25,6 +25,9 @@ const QUEUEPOS_POLL_MS = 2000;
 // How long the queue position poll waits for a request in flight before it starts another. fetch()
 // has no timeout of its own, so a request that never ends must not stop the poll for ever.
 const QUEUEPOS_INFLIGHT_LIMIT_MS = 30000;
+// How long the task list poll waits for a request in flight. After this time, the poll aborts the
+// request, shows a connection error, and starts a new request.
+const TASKLIST_INFLIGHT_LIMIT_MS = 30000;
 
 const SITE_TITLE = 'ATLAS Forced Photometry';
 
@@ -140,11 +143,18 @@ function updateQueueBadge(count) {
  * Run fn every ms milliseconds, skipping the ticks where polling is paused.
  *
  * The pause belongs to the repeating polls and to nothing else, so it is applied here, at the
- * only place that repeats. It used to sit inside the functions being polled, where it also
- * caught the many callers that are not polls at all — a click on a task, a filter, a page, a
- * delete, a history navigation — and silently dropped them, leaving the URL and the heading on
- * the new page while the tasks on screen stayed those of the old one, with nothing to correct it
- * until the mouse moved again (two minutes without a mousemove counts as "away").
+ * only place that repeats. The functions that this runs have no pause check of their own. Many
+ * of their callers are not polls:
+ *
+ * - a click on a task;
+ * - a filter;
+ * - a page;
+ * - a delete;
+ * - a history navigation.
+ *
+ * A pause check in the function would drop such a call. The URL and the heading would then show
+ * the new page, and the tasks on screen would stay those of the old page. The polls pause while
+ * the tab is hidden, and after two minutes with no activity of the user.
  */
 function pollInterval(fn, ms) {
     return setInterval(() => { if (!pollingPaused()) { fn(); } }, ms);
@@ -833,6 +843,9 @@ export const Task = React.memo(function Task(props) {
 }, taskPropsEqual);
 
 let tasklist_api_request_active = false;
+// the start time and the AbortController of the newest task list request
+let tasklist_api_request_since = null;
+let tasklist_api_request_controller = null;
 // set when a refresh was requested while a request was already in flight; the settled request
 // re-fetches so the refresh is delayed rather than lost
 let tasklist_refresh_queued = false;
@@ -1371,15 +1384,27 @@ export function TaskPage() {
         }
 
         if (tasklist_api_request_active && !usertriggered) {
-            // queued rather than dropped: a refresh requested here (e.g. by deleteTask, whose
-            // response raced the poll) would otherwise be swallowed, and the in-flight response
-            // was serialised before whatever prompted it, so its data is already stale
-            debug_log('queueing refresh behind the in-flight GET request');
-            tasklist_refresh_queued = true;
-            return;
+            if (Date.now() - tasklist_api_request_since < TASKLIST_INFLIGHT_LIMIT_MS) {
+                // queued rather than dropped: a refresh requested here (e.g. by deleteTask, whose
+                // response raced the poll) would otherwise be swallowed, and the in-flight response
+                // was serialised before whatever prompted it, so its data is already stale
+                debug_log('queueing refresh behind the in-flight GET request');
+                tasklist_refresh_queued = true;
+                return;
+            }
+
+            // fetch() has no time limit of its own, and a request that never ends would stop this
+            // poll for ever. The request below replaces the old request. Thus the old request is
+            // not current when its abort arrives, and this code shows the error.
+            debug_log('aborting a task list request older than the limit');
+            tasklist_api_request_controller.abort();
+            setState({ tasklist_api_error: 'Connection error' });
         }
 
         tasklist_api_request_active = true;
+        tasklist_api_request_since = Date.now();
+        const controller = new AbortController();
+        tasklist_api_request_controller = controller;
         const get_url = window.location.href;
         const isCurrent = startRequest(tasklistRequestRef);
         // held until the body is applied below; see the note at the storeEtag call
@@ -1397,7 +1422,8 @@ export function TaskPage() {
                 headers: request_headers,
                 // the browser HTTP cache would answer from its own copy and hide the 304 handling
                 cache: "no-store",
-                redirect: "manual"
+                redirect: "manual",
+                signal: controller.signal,
             })
             .then((response) => {
                 // Checked here as well as below, because everything from this point writes state:
@@ -1438,6 +1464,13 @@ export function TaskPage() {
                         // a handled case (the viewed task was deleted), not a server error: without
                         // this return it fell through to the message below and flashed
                         // "Server error (HTTP 404)" during a perfectly normal navigation.
+                        if (user_id < 0) {
+                            // A viewer who is not signed in has no list: the list answers 403, and
+                            // the page then goes to the login page. The viewer stays on this page,
+                            // and the empty results show that the task no longer exists.
+                            setState({ results: [], tasklist_api_error: '' });
+                            return null;
+                        }
                         // replaceState, not pushState: the entry for the deleted task is replaced,
                         // so Back does not land on it, get 404 again and push the list again.
                         window.history.replaceState({}, document.title, api_url_base);
@@ -1514,8 +1547,10 @@ export function TaskPage() {
                 }
                 if (data != null && data.hasOwnProperty('results')) {
                     if (data.results.length == 0 && new URL(window.location.href).searchParams.get('cursor') != null) {
-                        // page is empty. redirect to main page
-                        updateCursor(null);
+                        // page is empty. Go to the first page, and replace the history entry of
+                        // the empty page. A new entry makes Back return to the empty page, which
+                        // then goes to the first page again.
+                        updateCursor(null, true);
                     } else {
                         statechanges = data;
                     }
@@ -1602,7 +1637,7 @@ export function TaskPage() {
      * A reference inside a function body resolves when it is called rather than when it is
      * defined, so fetchData can name updateCursor, which is declared after it.
      */
-    const updateCursor = React.useCallback((new_cursor) => {
+    const updateCursor = React.useCallback((new_cursor, replace = false) => {
         if (new_cursor == new URL(window.location.href).searchParams.get('cursor')) {
             return;
         }
@@ -1616,10 +1651,14 @@ export function TaskPage() {
         }
         new_page_url.searchParams.delete('format');
 
-        window.history.pushState({}, document.title, new_page_url);
+        if (replace) {
+            window.history.replaceState({}, document.title, new_page_url);
+        } else {
+            window.history.pushState({}, document.title, new_page_url);
+        }
 
         // was a setState callback. The order does not matter: fetchData reads the URL from
-        // window.location, which pushState has already changed, not from state.
+        // window.location, which the history call has already changed, not from state.
         setState({ scrollToTopAfterUpdate: true });
         fetchData(true);
     }, [setState]);
@@ -1805,7 +1844,7 @@ export function TaskPage() {
             </ul>);
     } else if (state.results.length == 0) {
         /*
-        Two different nothings, which an empty results array does not tell apart on its own.
+        Three different nothings, which an empty results array does not tell apart on its own.
 
         Unfiltered, it means the account has no tasks at all: that is what every new account sees
         first, so the message says what to do next rather than only what is absent. The request form
@@ -1815,8 +1854,13 @@ export function TaskPage() {
         Under the Running/Finished filter it means only that nothing has started yet. The queued work
         the user is waiting on is still there, so telling them they have no tasks would be false --
         and inviting them to submit another position invites a duplicate.
+
+        A task page gets empty results only when the task no longer exists. See the 404 case in
+        fetchData.
         */
-        tasklist = filterIsActive('started', state.dataurl) ? (
+        tasklist = singletaskmode ? (
+            <p key="message" className="tasksempty">This task no longer exists.</p>
+        ) : filterIsActive('started', state.dataurl) ? (
             <p key="message" className="tasksempty">
                 Nothing running or finished yet. Queued tasks appear here once they start.
             </p>) : (

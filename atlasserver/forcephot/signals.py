@@ -18,6 +18,7 @@ from django.db.models import Q
 from django.db.models.signals import post_save
 from django.db.models.signals import pre_delete
 from django.dispatch import receiver
+from rest_framework.authtoken.models import Token
 
 from atlasserver.forcephot.models import PendingEmailVerification
 from atlasserver.forcephot.models import Task
@@ -45,12 +46,45 @@ def reclaim_task_files(sender: t.Any, instance: t.Any, **kwargs: t.Any) -> None:
     the results without Django. The image requests that other users made from this account's tasks
     go with them too, by cascade, so their files are reclaimed here as well.
     """
+    # This function locks the rows before any file goes, as Task.delete does. A PDF render
+    # publishes its file only for a live row that it locked, so it cannot publish after the files
+    # went. This runs inside the transaction of the collector, which holds the locks until the commit.
+    # The lock is on the primary key in the order of the ids, for the reason that
+    # forcephot.queue.calculate_queue_positions gives: a locking read through a different index
+    # can deadlock with Task.delete.
+    goingids = set(Task.objects.filter(Q(user=instance) | Q(parent_task__user=instance)).values_list("id", flat=True))
+    list(Task.objects.select_for_update().filter(id__in=sorted(goingids)).order_by("id").values_list("id", flat=True))
+
     going = (
-        Task.objects.filter(Q(user=instance) | Q(parent_task__user=instance))
+        Task.objects.filter(id__in=goingids)
         .select_related("parent_task")
         .prefetch_related(Task.prefetch_imagerequests())
     )
-    goingids = {task.id for task in going}
     for task in going:
         task.delete_result_files(going=goingids)
         task.forget_derived_cache()
+
+
+@receiver(post_save, sender=settings.AUTH_USER_MODEL, dispatch_uid="forcephot.delete_token_on_password_change")
+def delete_token_on_password_change(sender: t.Any, instance: t.Any, created: bool, **kwargs: t.Any) -> None:
+    """Delete the API token of an account when its password changes.
+
+    The token has no expiry. Thus temporary access to an account must not survive a change or a
+    reset of the password; see verification.send_email_change_confirmation.
+
+    set_password() keeps the new raw password in _password, and AbstractBaseUser.save() clears it
+    after this signal. Each path that sets a password calls set_password() and then save(): the
+    password change page, the password reset page, the two admin forms and the shell.
+
+    A login can also write a new hash, when the hasher or its parameters change. The setter of
+    check_password() clears _password before it saves, so that write keeps the token. Otherwise a
+    change of the hasher deletes the token of each user at the next login.
+    """
+    if created or getattr(instance, "_password", None) is None:
+        return
+
+    update_fields = kwargs.get("update_fields")
+    if update_fields is not None and "password" not in update_fields:
+        return
+
+    Token.objects.filter(user=instance).delete()

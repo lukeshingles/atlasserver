@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 
 {# The link itself does not activate the account: a GET on it only gets this page. Mail security #}
-{# gateways and link scanners fetch every URL in an incoming message, and an activation that #}
-{# happened on GET would be performed by the scanner rather than by the recipient -- which is #}
-{# exactly the ownership proof the link exists to obtain. The button below posts. #}
+{# gateways and link scanners fetch every URL in an incoming message. With an activation on GET, #}
+{# the scanner would perform the activation rather than the recipient. The link exists to get #}
+{# the proof of ownership from the recipient. The button below posts. #}
 {# no analytics: this page's own URL carries the token, and gtag would report it. See the #}
 {# analytics block in base.html. #}
 {% block analytics %}{% endblock %}

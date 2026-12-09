@@ -471,7 +471,10 @@ class Task(models.Model):
         if self.finishtimestamp or self.queuepos_relative is None:
             return None
 
-        return self.queuepos_relative - minqueuepos
+        # Not below zero. The caller reads the front and the row in two statements, and each
+        # statement sees the newest commit. A renumbering between them makes the front larger
+        # than the position of this row.
+        return max(0, self.queuepos_relative - minqueuepos)
 
     @property
     def queuepos(self) -> int | None:
@@ -651,8 +654,17 @@ class Task(models.Model):
             # This row locked first, before any file goes. RequestImages holds the same lock on
             # a parent while it copies the parent's data file for a new image request, so that
             # copy is complete, or not started, by the time the file is reclaimed here.
+            #
+            # The lock also reads the marker of an attempt and its start time. The instance can
+            # be older than the start of the attempt.
+            openattempt: tuple[bool, dt.datetime | None] | None = None
             if self.pk is not None:
-                list(Task.objects.select_for_update().filter(pk=self.pk).values_list("id", flat=True))
+                openattempt = (
+                    Task.objects.select_for_update()
+                    .filter(pk=self.pk)
+                    .values_list("attempt_open", "starttimestamp")
+                    .first()
+                )
 
             # cleanup associated files when removing a task object from the database
             self.delete_result_files()
@@ -665,7 +677,40 @@ class Task(models.Model):
                 self.save(update_fields=["is_archived", "task_modified_datetime"])
                 self.forget_derived_cache()
             else:
+                # The marker of the attempt goes with the row. A task runner that is stopped
+                # cannot record the end of the attempt, and the next task runner finds no
+                # marker. This row keeps the attempt for that task runner.
+                if openattempt is not None and openattempt[0]:
+                    DeletedTaskAttempt.objects.update_or_create(
+                        taskid=self.pk, defaults={"user_id": self.user_id, "started": openattempt[1]}
+                    )
                 super().delete(using=using, keep_parents=keep_parents)
+
+
+class DeletedTaskAttempt(models.Model):
+    """An attempt whose task was deleted before the task runner recorded the end of the attempt.
+
+    The marker Task.attempt_open goes away with the row of the task. While the task runner runs,
+    its main loop records the end of the attempt with no row of the task; see
+    taskrunner.main.record_attempt_end. A task runner that is stopped makes no record. The next
+    task runner reads these rows at its start, and it records the usage of each attempt; see
+    taskrunner.main.open_attempts.
+
+    Task.delete writes the row in the transaction that deletes the task. The record of the end
+    of the attempt deletes the row.
+    """
+
+    # the id that the task had. This is not a foreign key, because the row of the task is gone.
+    taskid = models.BigIntegerField(primary_key=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="deletedtaskattempts")
+    # the start of the attempt, as Task.starttimestamp had it
+    started = models.DateTimeField(null=True)
+
+    user_id: int
+
+    def __str__(self) -> str:
+        """Return a description for the admin and the shell."""
+        return f"task {self.taskid} of user {self.user_id}, started {self.started}"
 
 
 class UsageDay(models.Model):

@@ -11,9 +11,9 @@ from rest_framework.authentication import get_authorization_header
 
 # the same tuple ForcePhotPermission branches on, so the two cannot drift on what counts as a read.
 # Safe methods are throttled far more loosely than writes, but not exempt: the queue page polls the
-# task list every few seconds, so reads are the traffic most likely to be hammered, and they were
-# previously unlimited -- an unauthenticated caller could poll a task detail as fast as the server
-# would answer.
+# task list every few seconds, so reads are the traffic most likely to arrive in large volume, and
+# they were previously unlimited -- an unauthenticated caller could poll a task detail as fast as
+# the server would answer.
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.throttling import SimpleRateThrottle
@@ -211,7 +211,7 @@ class ThrottledBasicAuthentication(BasicAuthentication):
     @sensitive_variables("password")
     def authenticate_credentials(self, userid: str, password: str, request: t.Any = None) -> t.Any:
         if request is not None and login_failures_exceeded(request):
-            raise exceptions.Throttled(detail=LOGIN_LIMIT_MESSAGE)
+            raise exceptions.Throttled(wait=LOGIN_FAILURE_WINDOW_SECONDS, detail=LOGIN_LIMIT_MESSAGE)
 
         try:
             return super().authenticate_credentials(userid, password, request)

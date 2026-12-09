@@ -319,7 +319,7 @@ def request_recalc() -> None:
 
     Cheaper than renumbering here: calculate_queue_positions() locks every queued row, so calling
     it inline made a submission wait for the whole queue and serialised concurrent submitters
-    behind one another. The runner already polls this table twice a second, and it is the only
+    behind one another. The task runner already polls this table twice a second, and it is the only
     process that changes which task is running, so it is the natural owner of the ordering.
     """
     cache = caches["default"]
@@ -357,10 +357,10 @@ def next_queuepos_relative() -> int:
 def typical_runtime_seconds() -> dict[str, float]:
     """Return the median recent run time, in seconds, of each request type that has enough samples.
 
-    This is what the queue page multiplies by the number of tasks ahead to estimate a wait, so it
-    lives here beside the position numbering it is read with rather than in the web layer: it takes
-    no request, answers a question about how fast the queue drains, and the runner can import this
-    module without pulling in DRF and the rest of the web stack (see the note at the top of it).
+    The queue page multiplies this value by the number of tasks ahead to estimate a wait. The page
+    reads it with the queue positions, so this function is here and not in the web layer. It takes
+    no request, and it tells how fast the queue drains. The task runner can import this module
+    without DRF and the rest of the web stack (see the note at the top of the module).
 
     Keyed by request type because they are not comparable: an IMGZIP request retrieves up to a
     thousand images where an FP task fits one light curve, so a single figure across both would

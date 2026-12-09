@@ -61,6 +61,24 @@ def taskrunner_session_exists() -> bool:
 
 TASKRUNNER_PIDFILE = Path("/tmp/atlasforced/taskrunner.pid")
 
+# The script that writes TASKRUNNER_PIDFILE. The pid in the file is the pid of the bash process
+# that runs this script, and the path of the script is in the command line of that process.
+SUPERVISOR_SCRIPT = "supervise_atlastaskrunner.sh"
+
+
+def is_supervisor_process(pid: int) -> bool:
+    """Return True if the process with this pid runs SUPERVISOR_SCRIPT.
+
+    A pid file outlives an unclean exit, and a different process can have the pid later. A process
+    that does not exist, or whose command line this user cannot read, is not the supervisor: the
+    supervisor runs as this user.
+    """
+    try:
+        cmdline = psutil.Process(pid).cmdline()
+    except psutil.Error:
+        return False
+    return any(Path(arg).name == SUPERVISOR_SCRIPT for arg in cmdline)
+
 
 def read_pidfile(pidfile: Path) -> int | None:
     """Return the pid the file holds, or None for a file that does not hold one.
@@ -83,11 +101,11 @@ def start() -> None:
         print("Starting atlastaskrunner tmux session")
         if TASKRUNNER_PIDFILE.is_file():
             pid = read_pidfile(TASKRUNNER_PIDFILE)
-            if pid is None or not psutil.pid_exists(pid):
-                # process ended, or the file is not a pid: either way it must not stop a start
+            if pid is None or not is_supervisor_process(pid):
+                # the supervisor ended, or the file is not a pid: either way it must not stop a start
                 TASKRUNNER_PIDFILE.unlink(missing_ok=True)
 
-        supervisorpath = ATLASSERVERPATH / "atlasserver" / "taskrunner" / "supervise_atlastaskrunner.sh"
+        supervisorpath = ATLASSERVERPATH / "atlasserver" / "taskrunner" / SUPERVISOR_SCRIPT
         run_command(
             [
                 "tmux",

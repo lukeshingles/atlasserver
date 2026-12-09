@@ -25,19 +25,19 @@ export ATLASSERVER_NTHREADPERPROC='1'
 # export ATLASSERVER_PATH='/Users/example/atlasserver'
 
 # Number of reverse proxies in front of this server that maintain X-Forwarded-For. Leave at 0
-# unless one really is in front: with 0 the header is ignored and the client address is taken from
-# the connection, which is what stops a caller choosing the country their submissions are filed
+# unless one really is in front. With 0, the server ignores the header and takes the client address
+# from the connection. This stops a caller choosing the country their submissions are filed
 # under. Count the proxies exactly — one hop too many reads a value the client wrote. The
 # production server has one: the Apache of the host forwards to port 8086 with ProxyPass, which
 # appends the header. Set 1 there, or each per-address limit becomes one limit for all clients.
 export ATLASSERVER_TRUSTED_PROXY_COUNT='0'
 
 # Origin used to build the links in account-verification and email-change mail. Set this in
-# production: without it the links are built from the request's Host header, and ALLOWED_HOSTS
-# holds wildcard entries (.qub.ac.uk, .fallingstar-data.com), so anyone able to serve one of those
-# subdomains could have the server mail a victim a link pointing at them — and be handed the
-# victim's token when it is opened. Leave it unset in development, where the request is what you
-# want. Must include the scheme.
+# production. Without it, the server builds the links from the Host header of the request, and
+# ALLOWED_HOSTS holds wildcard entries (.qub.ac.uk, .fallingstar-data.com), so anyone able to
+# serve one of those subdomains could have the server mail a victim a link pointing at them —
+# and be handed the victim's token when it is opened. Leave it unset in development, where the
+# request is what you want. Must include the scheme.
 export ATLASSERVER_SITE_ORIGIN='https://fallingstar-data.com'
 
 # The standing note in the box above the content, on every page: a caveat about the data. Leave it

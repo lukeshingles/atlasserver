@@ -78,6 +78,7 @@ from atlasserver.forcephot.admin import LONG_TEXT_STYLE
 from atlasserver.forcephot.admin import TASK_LOCATIONS_COUNT
 from atlasserver.forcephot.context_processors import queued_task_count
 from atlasserver.forcephot.misc import splitradeclist
+from atlasserver.forcephot.models import DeletedTaskAttempt
 from atlasserver.forcephot.models import PendingEmailVerification
 from atlasserver.forcephot.models import Task
 from atlasserver.forcephot.models import UsageDay
@@ -342,6 +343,7 @@ class FairShareQueueTests(TestCase):
             tempfile.TemporaryDirectory() as tmpdir,
             override_settings(STATIC_ROOT=tmpdir),
             mock.patch.object(taskrunner_main, "log_general") as log,
+            mock.patch.object(taskrunner_main, "remove_old_remote_files"),
         ):
             taskrunner_main.do_maintenance()
 
@@ -467,6 +469,7 @@ class FairShareQueueTests(TestCase):
             tempfile.TemporaryDirectory() as tmpdir,
             override_settings(STATIC_ROOT=tmpdir),
             mock.patch.object(taskrunner_main, "log_general"),
+            mock.patch.object(taskrunner_main, "remove_old_remote_files"),
         ):
             taskrunner_main.do_maintenance()
 
@@ -607,6 +610,71 @@ class FairShareQueueTests(TestCase):
         assert Task.objects.get(pk=recorded.pk).retry_after == retry_after
         calculate_queue_positions(running_taskids=set())
         assert sorted(task.pk for task in self.waiting()) == sorted([stopped.pk, waits.pk])
+
+    def test_a_new_task_runner_records_the_attempt_of_a_task_deleted_while_no_task_runner_ran(self) -> None:
+        (task,) = self.add_queued(self.light, 1)
+        now = timezone.now()
+        started = now - dt.timedelta(seconds=300)
+        # this instance is from before the start of the attempt, as the instance of a request can be
+        older = Task.objects.get(pk=task.pk)
+        with mock.patch.object(taskrunner_main, "log_general"):
+            taskrunner_main.mark_started(task)
+        Task.objects.filter(pk=task.pk).update(starttimestamp=started)
+        taskid = task.pk
+        # the task runner stopped, and the user deletes the task before the next task runner starts
+        assert not older.attempt_open
+        older.delete()
+        assert not Task.objects.filter(pk=taskid).exists()
+        messages: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # the old main loop wrote its status for the last time 60 seconds ago
+            statuspath = Path(tmpdir, "taskrunner_status.json")
+            lastwrite = (now - dt.timedelta(seconds=60)).isoformat()
+            statuspath.write_text(json.dumps({"written": lastwrite}), encoding="utf-8")
+            with mock.patch.object(runnerstatus, "STATUS_PATH", statuspath):
+                left = taskrunner_main.open_attempts(logfunc=messages.append)
+                assert [(attempt.taskid, attempt.userid, attempt.failed) for attempt in left] == [
+                    (taskid, self.light.pk, False)
+                ]
+                assert taskrunner_main.record_ended_attempts(left, logfunc=messages.append) == []
+                # a second start of a task runner finds no attempt
+                assert taskrunner_main.open_attempts(logfunc=messages.append) == []
+
+        # 240 seconds from the start to the last status
+        records = list(UsageDay.objects.filter(user=self.light))
+        assert sum(record.tasks for record in records) == 1
+        assert abs(sum(record.seconds for record in records) - 240.0) < 2.0, records
+        assert not DeletedTaskAttempt.objects.exists()
+
+    def test_a_task_deleted_while_the_task_runner_runs_gets_one_record(self) -> None:
+        (task,) = self.add_queued(self.light, 1)
+        with mock.patch.object(taskrunner_main, "log_general"):
+            taskrunner_main.mark_started(task)
+        taskid = task.pk
+        Task.objects.get(pk=taskid).delete()
+        assert list(DeletedTaskAttempt.objects.values_list("taskid", "user_id")) == [(taskid, self.light.pk)]
+
+        # the main loop records the end of the attempt when the slot process ends
+        assert taskrunner_main.record_attempt_end(taskid, self.light.pk, 100.0)
+        assert not DeletedTaskAttempt.objects.exists()
+        # the next task runner finds no attempt, and thus it adds no second record
+        with mock.patch.object(runnerstatus, "read_status", side_effect=OSError):
+            assert taskrunner_main.open_attempts(logfunc=lambda _msg: None) == []
+        records = list(UsageDay.objects.filter(user=self.light))
+        assert sum(record.tasks for record in records) == 1
+        assert abs(sum(record.seconds for record in records) - 100.0) < 1e-6, records
+
+    def test_a_deleted_task_with_no_attempt_leaves_no_row(self) -> None:
+        queued, finished = self.add_queued(self.light, 2)
+        with mock.patch.object(taskrunner_main, "log_general"):
+            taskrunner_main.mark_started(finished)
+            taskrunner_main.mark_finished(finished, error_msg=None)
+        # a queued task has no attempt, and a finished task keeps its row and its marker
+        queued.delete()
+        Task.objects.get(pk=finished.pk).delete()
+        assert not DeletedTaskAttempt.objects.exists()
+        assert Task.objects.get(pk=finished.pk).attempt_open
 
     def test_an_attempt_with_no_end_gets_no_run_time_when_there_is_no_status_file(self) -> None:
         stopped = self.add_queued(self.light, 1)[0]
@@ -2455,6 +2523,56 @@ class EmailChangeTests(TestCase):
         assert "already exists" in response.content.decode().lower()
         assert not django_mail.outbox, "a confirmation went to an address that is already taken"
 
+    @staticmethod
+    def make_unverified_account(email: str) -> User:
+        """Return an account that waits for the confirmation of its address, as register makes it."""
+        unverified = User.objects.create_user(username="squatter", email=email, password=None, is_active=False)
+        PendingEmailVerification.objects.create(user=unverified)
+        return unverified
+
+    def test_an_unverified_account_does_not_block_an_email_change(self) -> None:
+        # Registration replaces such an account, and a resend keeps it for ever.
+        unverified = self.make_unverified_account("pending@example.com")
+        self.client.force_login(self.user)
+
+        asked = self.request_email_change("pending@example.com")
+
+        assert "already exists" not in asked.content.decode().lower()
+        assert len(django_mail.outbox) == 1, len(django_mail.outbox)
+
+        confirmed = self.client.post(self.confirmation_link())
+
+        assert confirmed.status_code == 200, confirmed.status_code
+        self.user.refresh_from_db()
+        assert self.user.email == "pending@example.com"
+        assert not User.objects.filter(pk=unverified.pk).exists(), "the unverified account still has the address"
+
+    def test_an_unverified_account_made_after_the_request_does_not_block_the_confirmation(self) -> None:
+        self.client.force_login(self.user)
+        self.request_email_change("pending@example.com")
+        unverified = self.make_unverified_account("pending@example.com")
+
+        confirmed = self.client.post(self.confirmation_link())
+
+        assert confirmed.status_code == 200, confirmed.status_code
+        self.user.refresh_from_db()
+        assert self.user.email == "pending@example.com"
+        assert not User.objects.filter(pk=unverified.pk).exists()
+
+    def test_an_account_verified_before_the_confirmation_keeps_its_address(self) -> None:
+        unverified = self.make_unverified_account("pending@example.com")
+        self.client.force_login(self.user)
+        self.request_email_change("pending@example.com")
+        unverified.is_active = True
+        unverified.save()
+
+        refused = self.client.post(self.confirmation_link())
+
+        assert refused.status_code == 400, refused.status_code
+        self.user.refresh_from_db()
+        assert self.user.email == "old@example.com"
+        assert User.objects.filter(pk=unverified.pk, email="pending@example.com").exists()
+
     @override_settings(SITE_ORIGIN="https://fallingstar-data.com")
     def test_the_confirmation_link_ignores_the_host_header_too(self) -> None:
         # same exposure as the verification link, and the same fix
@@ -3036,6 +3154,39 @@ class TaskListEtagTests(TestCase):
             reverse("task-detail", args=[task.id]), HTTP_ACCEPT="application/json", HTTP_IF_NONE_MATCH=etag
         )
         assert conditional.status_code == 304
+
+    def test_the_detail_body_is_as_new_as_its_etag(self) -> None:
+        """A finish that commits between the read of the row and the ETag must be in the body.
+
+        An older body with the newer ETag gets a 304 on each poll until the ETag changes again.
+        """
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0)
+        real_etag = views.get_tasklist_etag
+
+        def finish_then_etag(*args: t.Any, **kwargs: t.Any) -> str:
+            Task.objects.filter(id=task.id).update(finishtimestamp=timezone.now())
+            return real_etag(*args, **kwargs)
+
+        with mock.patch.object(views, "get_tasklist_etag", side_effect=finish_then_etag):
+            response = self.client.get(reverse("task-detail", args=[task.id]), HTTP_ACCEPT="application/json")
+
+        assert response.status_code == 200, response.status_code
+        assert response.json()["finishtimestamp"] is not None, "the body is older than its ETag"
+
+    def test_an_image_request_by_staff_invalidates_the_owners_etag(self) -> None:
+        # a staff user can request the images of the task of another user. The image request then
+        # belongs to the staff user, and the row of the parent shows it.
+        staff = User.objects.create_user(username="etagstaff", email="es@example.com", password=None, is_staff=True)
+        parent = Task.objects.create(user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        detailurl = reverse("task-detail", args=[parent.id])
+        listetag = self.get_list()["ETag"]
+        detailetag = self.client.get(detailurl, HTTP_ACCEPT="application/json")["ETag"]
+
+        Task.objects.create(user=staff, ra=1.0, dec=2.0, request_type="IMGZIP", parent_task=parent)
+
+        assert self.get_list(etag=listetag).status_code == 200
+        detail = self.client.get(detailurl, HTTP_ACCEPT="application/json", HTTP_IF_NONE_MATCH=detailetag)
+        assert detail.status_code == 200, detail.status_code
 
 
 class SiteOriginSettingTests(SimpleTestCase):
@@ -4100,6 +4251,51 @@ class TaskResultsArePublicTests(TestCase):
                 with self.subTest(url=url):
                     assert self.client.get(url).status_code == 200, url
 
+    @staticmethod
+    @contextlib.contextmanager
+    def file_goes_after_check(target: Path, checks_before: int = 0) -> t.Generator[None]:
+        """Remove target just after the view checks it with is_file, as a delete at that time does.
+
+        checks_before is the number of checks of target that the view makes before the last one.
+        """
+        real_is_file = Path.is_file
+        seen = itertools.count()
+
+        def is_file(path: Path) -> bool:
+            found = real_is_file(path)
+            if path == target and next(seen) == checks_before:
+                target.unlink()
+            return found
+
+        with mock.patch.object(Path, "is_file", is_file):
+            yield
+
+    def test_a_file_deleted_after_the_check_is_not_a_server_error(self) -> None:
+        # the view checks the file and then opens it, and a delete of the task can come between
+        cases = [
+            ("taskresultdata", ".txt", 0, 404),
+            ("taskpdfplot", ".pdf", 1, 404),
+            # a data file that does not exist gives an empty plot, and not a 404
+            ("resultplotdatajs", ".txt", 0, 200),
+        ]
+        self.task.request_type = "FP"
+        self.task.save()
+        for urlname, suffix, checks_before, expected in cases:
+            with (
+                self.subTest(url=urlname),
+                tempfile.TemporaryDirectory() as tmpdir,
+                override_settings(STATIC_ROOT=tmpdir),
+            ):
+                self.write_result_files(tmpdir)
+                target = Path(tmpdir, self.task.localresultfileprefix()).with_suffix(suffix)
+                with self.file_goes_after_check(target, checks_before):
+                    response = self.client.get(reverse(urlname, args=[self.task.id]))
+
+                assert response.status_code == expected, response.status_code
+                assert not target.exists(), "the test did not remove the file"
+                if urlname == "resultplotdatajs":
+                    assert not response.content, response.content[:200]
+
 
 class ResultPlotDataColumnTests(TestCase):
     """A result file this view cannot read must give an empty plot, not a server error.
@@ -4391,6 +4587,36 @@ class RequestImagesTests(TestCase):
 
         parentreads = [q["sql"] for q in queries if "forcephot_task" in q["sql"] and f"= {parent.id}" in q["sql"]]
         assert any("FOR UPDATE" in sql for sql in parentreads), parentreads
+
+    def test_the_user_row_is_locked_before_the_count_of_image_requests(self) -> None:
+        # parallel requests for different parents each lock only their own parent. Without a lock
+        # on the user row, each of them counts the same image requests and passes the limit.
+        parent = Task.objects.create(user=self.user, ra=1.0, dec=2.0, request_type="FP", finishtimestamp=timezone.now())
+        self.client.force_login(self.user)
+        locked: list[type[models.Model]] = []
+        real_select_for_update = models.QuerySet.select_for_update
+
+        def record(queryset: models.QuerySet, *args: t.Any, **kwargs: t.Any) -> models.QuerySet:
+            locked.append(queryset.model)
+            return real_select_for_update(queryset, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
+            prefix = Path(tmpdir, parent.localresultfileprefix())
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            prefix.with_suffix(".txt").write_text("observations")
+
+            with (
+                mock.patch.object(models.QuerySet, "select_for_update", record),
+                CaptureQueriesContext(connection) as queries,
+            ):
+                response = self.client.post(reverse("requestimages", args=[parent.id]))
+
+        assert response.status_code == 302, response.status_code
+        assert User in locked, locked
+        if connection.features.has_select_for_update:
+            assert any("FOR UPDATE" in q["sql"] and "auth_user" in q["sql"] for q in queries), [
+                q["sql"] for q in queries
+            ]
 
     def test_a_queued_request_without_its_own_input_gets_a_copy_before_the_parent_goes(self) -> None:
         # an image request from before requests had their own copy reads the parent's file when
@@ -5012,6 +5238,51 @@ class TaskRunnerPidFileTests(TestCase):
             pidfile.write_text("4242\n", encoding="utf-8")
             assert atlastaskrunner.read_pidfile(pidfile) == 4242
 
+    def start_with_pid_of(self, process: t.Any) -> tuple[Path, mock.Mock, bool]:
+        """Run start() with a pid file that holds the pid of `process`.
+
+        Return the pid file, the mock of run_command, and whether the pid file was there after the start.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pidfile = Path(tmpdir, "taskrunner.pid")
+            pidfile.write_text(f"{process.pid}\n", encoding="utf-8")
+            with (
+                mock.patch.object(atlastaskrunner, "TASKRUNNER_PIDFILE", pidfile),
+                mock.patch.object(atlastaskrunner, "taskrunner_session_exists", return_value=False),
+                mock.patch.object(atlastaskrunner, "run_command") as run,
+                mock.patch("builtins.print"),
+            ):
+                atlastaskrunner.start()
+            return pidfile, run, pidfile.exists()
+
+    def test_a_pid_file_of_a_different_process_does_not_stop_a_start(self) -> None:
+        # The pid file outlives an unclean exit, and a different process can have the pid later.
+        # The supervisor then finds the pid file and exits, and no task runner starts.
+        _pidfile, run, kept = self.start_with_pid_of(psutil.Process())
+
+        assert run.called, "the task runner was not started"
+        assert not kept, "the pid file of a different process was kept"
+
+    def test_a_pid_file_of_the_supervisor_stays(self) -> None:
+        supervisor = mock.Mock(pid=4242)
+        supervisor.cmdline.return_value = [
+            "/bin/bash",
+            str(atlastaskrunner.ATLASSERVERPATH / "atlasserver" / "taskrunner" / "supervise_atlastaskrunner.sh"),
+        ]
+        with mock.patch.object(atlastaskrunner.psutil, "Process", return_value=supervisor):
+            _pidfile, _run, kept = self.start_with_pid_of(supervisor)
+
+        assert kept, "the pid file of a running supervisor was removed"
+
+    def test_a_pid_file_of_a_process_that_ended_or_cannot_be_read_is_removed(self) -> None:
+        for error in (psutil.NoSuchProcess(4242), psutil.AccessDenied(4242)):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(atlastaskrunner.psutil, "Process", side_effect=error):
+                    _pidfile, run, kept = self.start_with_pid_of(mock.Mock(pid=4242))
+
+                assert run.called
+                assert not kept, "the pid file was kept"
+
 
 class TaskCreateLimitTests(TestCase):
     def setUp(self) -> None:
@@ -5064,6 +5335,61 @@ class TaskCreateLimitTests(TestCase):
 
         assert response.status_code == 400, response.status_code
         assert Task.objects.filter(user_id=self.user.pk).count() == MAX_USER_TASKS
+
+    def test_the_limit_is_counted_again_before_the_insert(self) -> None:
+        """Parallel submissions each pass the first count, and together they go past the limit.
+
+        The tasks that the mock adds are the tasks of a parallel submission that commits after the
+        first count of this submission.
+        """
+        self.client.force_login(self.user)
+
+        def parallel_submission(_request: t.Any) -> dict[str, str | None]:
+            Task.objects.bulk_create([Task(user=self.user, ra=1.0, dec=2.0) for _ in range(2)])
+            return {}
+
+        with (
+            mock.patch.object(views, "MAX_USER_TASKS", 2),
+            mock.patch.object(views, "client_location_fields", side_effect=parallel_submission),
+        ):
+            response = self.client.post(
+                reverse("task-list"),
+                data=json.dumps({"ra": 10.0, "dec": 20.0}),
+                content_type="application/json",
+                HTTP_ACCEPT="application/json",
+            )
+
+        assert response.status_code == 400, response.status_code
+        assert "too many unfinished tasks" in json.dumps(response.json()), response.json()
+        assert Task.objects.filter(user_id=self.user.pk).count() == 2
+
+    def test_the_second_count_is_under_a_lock_on_the_user_row(self) -> None:
+        # without the lock, two parallel submissions each count before the insert of the other
+        self.client.force_login(self.user)
+        locked: list[type[models.Model]] = []
+        real_select_for_update = models.QuerySet.select_for_update
+
+        def record(queryset: models.QuerySet, *args: t.Any, **kwargs: t.Any) -> models.QuerySet:
+            locked.append(queryset.model)
+            return real_select_for_update(queryset, *args, **kwargs)
+
+        with (
+            mock.patch.object(models.QuerySet, "select_for_update", record),
+            CaptureQueriesContext(connection) as queries,
+        ):
+            response = self.client.post(
+                reverse("task-list"),
+                data=json.dumps({"ra": 10.0, "dec": 20.0}),
+                content_type="application/json",
+                HTTP_ACCEPT="application/json",
+            )
+
+        assert response.status_code == 201, response.status_code
+        assert User in locked, locked
+        if connection.features.has_select_for_update:
+            assert any("FOR UPDATE" in q["sql"] and "auth_user" in q["sql"] for q in queries), [
+                q["sql"] for q in queries
+            ]
 
 
 class TaskCreateAtomicityTests(TestCase):
@@ -5918,6 +6244,113 @@ class RemoteStopTests(TestCase):
         assert any("took more than" in line for line in logged), logged
 
 
+class RemoteCleanUpTests(TestCase):
+    """The hourly maintenance removes the old remote files of the attempts that nothing collected.
+
+    A stop, a local time limit, a failed connection and a failed copy keep the remote files for the
+    next attempt. If the user deletes the task before that attempt, nothing else removes them.
+    """
+
+    sshoptions: t.ClassVar[list[str]] = ["-oControlPath=~/x/atlas-0-stop"]
+
+    def run_cleanup(self, **run_kwargs: t.Any) -> tuple[list[str], mock.Mock]:
+        """Run remove_old_remote_files with a mock of subprocess.run, and return the log and that mock."""
+        logged: list[str] = []
+        run_kwargs.setdefault("return_value", mock.Mock(returncode=0, stdout="", stderr=""))
+        with (
+            mock.patch.object(taskrunner_main, "ssh_options", return_value=self.sshoptions) as options,
+            mock.patch.object(taskrunner_main, "open_ssh_master", return_value=True) as opened,
+            mock.patch.object(taskrunner_main.subprocess, "run", **run_kwargs) as run,
+        ):
+            taskrunner_main.remove_old_remote_files(logged.append)
+
+        # the stop connection of the first group of slots, which exists already
+        assert options.call_args.args[0] == 0, options.call_args
+        assert options.call_args.kwargs == {"stop": True}, options.call_args
+        assert opened.call_args.args[:2] == (0, self.sshoptions), opened.call_args
+        assert opened.call_args.kwargs == {"stop": True}, opened.call_args
+        return logged, run
+
+    def test_the_command(self) -> None:
+        logged, run = self.run_cleanup()
+
+        command = run.call_args.args[0]
+        assert command[:-1] == ["ssh", *self.sshoptions, taskrunner_main.REMOTE_SERVER], command
+        assert command[-1] == (
+            "find ~/atlasserver/results -mindepth 1 -maxdepth 1 "
+            r"\( -regex '.*/job[0-9][0-9]*\..*' -o -regex '.*/stop\.job[0-9][0-9]*\..*' "
+            r"-o -regex '.*/task[0-9][0-9]*' \) "
+            "-mmin +1440 -print -exec rm -rf -- {} +"
+        ), command[-1]
+        assert run.call_args.kwargs["timeout"] == taskrunner_main.REMOTE_STOP_TIMEOUT_SECONDS
+        assert logged == ["Removed 0 remote files and directories that are older than 24 hours"], logged
+
+    def test_the_age_is_much_longer_than_an_attempt(self) -> None:
+        # a file of an attempt that runs, or of a task that waits for its next attempt, must stay
+        assert taskrunner_main.REMOTE_FILE_MAX_AGE_SECONDS >= 2 * taskrunner_main.TASK_MAXTIME_SECONDS
+
+    def test_the_command_removes_only_old_entries_of_the_task_runner(self) -> None:
+        # the real command runs here in a shell, with HOME in a temporary directory
+        _logged, run = self.run_cleanup()
+        command = run.call_args.args[0][-1]
+
+        with tempfile.TemporaryDirectory() as home:
+            resultdir = Path(home, "atlasserver", "results")
+            resultdir.mkdir(parents=True)
+            old = time.time() - 2 * taskrunner_main.REMOTE_FILE_MAX_AGE_SECONDS
+            token = "a" * 32
+            removed = ["job00042.txt", f"job00042.{token}.pid", f"stop.job00042.{token}", "task00042"]
+            kept = ["notes.txt", "jobABC.txt", "job00042", "stop.txt", "taskABC", "job00043.txt", "task00043"]
+            for name in removed + kept:
+                if name.startswith("task"):
+                    Path(resultdir, name).mkdir()
+                    Path(resultdir, name, "stack.fits").touch()
+                else:
+                    Path(resultdir, name).touch()
+                if name not in {"job00043.txt", "task00043"}:
+                    os.utime(Path(resultdir, name), (old, old))
+
+            env = {**os.environ, "HOME": home}
+            result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, check=False)
+            left = sorted(path.name for path in resultdir.iterdir())
+
+        assert result.returncode == 0, result.stderr
+        assert left == sorted(kept), left
+        assert len(result.stdout.splitlines()) == len(removed), result.stdout
+
+    def test_a_failure_is_only_logged(self) -> None:
+        logged, _run = self.run_cleanup(side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=60))
+        assert any("could not remove the old remote files" in line for line in logged), logged
+
+        logged, _run = self.run_cleanup(
+            return_value=mock.Mock(returncode=1, stdout="", stderr="find: No such file or directory")
+        )
+        assert any("could not remove the old remote files" in line for line in logged), logged
+        assert any("No such file or directory" in line for line in logged), logged
+
+    def test_with_no_stop_connection_no_command_runs(self) -> None:
+        # an ssh with no options can open a connection of its own; see SSH_NO_OWN_CONNECTION
+        logged: list[str] = []
+        for options, isopen in (([], True), (self.sshoptions, False)):
+            with (
+                mock.patch.object(taskrunner_main, "ssh_options", return_value=options),
+                mock.patch.object(taskrunner_main, "open_ssh_master", return_value=isopen),
+                mock.patch.object(taskrunner_main.subprocess, "run") as run,
+            ):
+                taskrunner_main.remove_old_remote_files(logged.append)
+            run.assert_not_called()
+        assert any("no stop connection" in line for line in logged), logged
+
+    def test_the_hourly_maintenance_removes_the_old_remote_files(self) -> None:
+        with (
+            mock.patch.object(taskrunner_main, "log_general"),
+            mock.patch.object(taskrunner_main, "remove_old_remote_files") as cleanup,
+        ):
+            taskrunner_main.do_maintenance()
+
+        cleanup.assert_called_once()
+
+
 class SlotStopSignalTests(SimpleTestCase):
     """A stop signal waits for the poll loop, and a slot stops when its task runner is gone."""
 
@@ -6003,6 +6436,77 @@ class SlotStopSignalTests(SimpleTestCase):
         assert not taskrunner_main.attempt_must_stop()
 
 
+class LogRotationTests(SimpleTestCase):
+    """The main process and the slot processes write the same log, and each one can archive it."""
+
+    def write_old_log(self, logdir: Path) -> Path:
+        """Write a log of yesterday, and return its path."""
+        latest = Path(logdir, "fprunnerlog_latest.txt")
+        latest.write_text("yesterday\n", encoding="utf-8")
+        old = time.time() - 86400
+        os.utime(latest, (old, old))
+        return latest
+
+    def test_a_second_process_does_not_archive_the_log_again(self) -> None:
+        # This process reads the old time of the last write. Before it gets the lock, a different
+        # process archives the log and writes the first line of today. A second copy would then
+        # replace the archive of yesterday with that line.
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(taskrunner_main.runnerstatus, "LOG_DIR", Path(tmpdir)),
+            mock.patch("builtins.print"),
+        ):
+            latest = self.write_old_log(Path(tmpdir))
+            yesterday = dt.datetime.fromtimestamp(latest.stat().st_mtime, tz=dt.UTC)
+            archive = Path(tmpdir, f"fprunnerlog_{yesterday:%Y-%m-%d}.txt")
+            realflock = fcntl.flock
+            locks: list[int] = []
+
+            def other_process_first(fd: t.Any, operation: int) -> None:
+                if operation == fcntl.LOCK_EX and not locks:
+                    shutil.copyfile(latest, archive)
+                    latest.write_text("first line of today\n", encoding="utf-8")
+                locks.append(operation)
+                realflock(fd, operation)
+
+            with mock.patch.object(taskrunner_main.fcntl, "flock", side_effect=other_process_first):
+                taskrunner_main.log_general("second line of today")
+
+            assert fcntl.LOCK_EX in locks, locks
+            assert archive.read_text(encoding="utf-8") == "yesterday\n"
+            assert latest.read_text(encoding="utf-8").splitlines()[0] == "first line of today"
+            assert latest.read_text(encoding="utf-8").splitlines()[1].endswith("  second line of today")
+            assert sorted(path.name for path in Path(tmpdir).glob("*.txt")) == sorted([archive.name, latest.name])
+
+    def test_the_archive_is_made_once(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(taskrunner_main.runnerstatus, "LOG_DIR", Path(tmpdir)),
+            mock.patch("builtins.print"),
+        ):
+            latest = self.write_old_log(Path(tmpdir))
+            yesterday = dt.datetime.fromtimestamp(latest.stat().st_mtime, tz=dt.UTC)
+            taskrunner_main.log_general("one")
+            taskrunner_main.log_general("two")
+
+            archive = Path(tmpdir, f"fprunnerlog_{yesterday:%Y-%m-%d}.txt")
+            assert archive.read_text(encoding="utf-8") == "yesterday\n"
+            lines = latest.read_text(encoding="utf-8").splitlines()
+            assert [line.split("  ", 1)[1] for line in lines] == ["one", "two"], lines
+
+    def test_a_lock_failure_does_not_stop_the_log(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(taskrunner_main.runnerstatus, "LOG_DIR", Path(tmpdir)),
+            mock.patch("builtins.print"),
+            mock.patch.object(taskrunner_main.fcntl, "flock", side_effect=OSError(37, "No locks available")),
+        ):
+            latest = self.write_old_log(Path(tmpdir))
+            taskrunner_main.log_general("written without the lock")
+
+            assert latest.read_text(encoding="utf-8").endswith("  written without the lock\n")
+
+
 class LostConnectionTests(TestCase):
     """The task runner has no request, so nothing else closes a connection that the database closed."""
 
@@ -6034,6 +6538,97 @@ class LostConnectionTests(TestCase):
             assert taskrunner_main.task_exists(taskid=123456) is False
 
         check.assert_called_once_with()
+
+
+class MainLoopDatabaseErrorTests(TestCase):
+    """An error of the database must not stop the main loop.
+
+    If main() ends, the interpreter waits for each slot process, for up to TASK_MAXTIME_SECONDS,
+    and no task starts in that time.
+    """
+
+    class EndOfTestError(Exception):
+        """The fake sleep raises this after the last pass of the main loop."""
+
+    def run_main(self, passes: int, **patches: t.Any) -> list[str]:
+        """Run main() for a number of passes, with these attributes of taskrunner_main patched, and return the log."""
+        logged: list[str] = []
+        sleeps = itertools.count()
+
+        def sleep(_seconds: float) -> None:
+            if next(sleeps) >= passes:
+                raise self.EndOfTestError
+
+        with contextlib.ExitStack() as stack:
+            tmpdir = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(mock.patch.object(taskrunner_main.runnerstatus, "LOG_DIR", Path(tmpdir)))
+            stack.enter_context(mock.patch.object(taskrunner_main, "signal"))
+            stack.enter_context(mock.patch.object(taskrunner_main.mp, "set_start_method"))
+            stack.enter_context(mock.patch.object(taskrunner_main.time, "sleep", side_effect=sleep))
+            stack.enter_context(
+                mock.patch.object(taskrunner_main, "log_general", side_effect=lambda msg, *_a, **_k: logged.append(msg))
+            )
+            stack.enter_context(mock.patch.object(taskrunner_main, "open_attempts_when_readable", return_value=[]))
+            stack.enter_context(mock.patch.object(taskrunner_main, "replace_lost_connection"))
+            stack.enter_context(mock.patch.object(taskrunner_main, "do_maintenance"))
+            stack.enter_context(mock.patch.object(taskrunner_main, "current_usage", return_value={}))
+            stack.enter_context(mock.patch.object(taskrunner_main.taskqueue, "calculate_queue_positions"))
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(taskrunner_main, name, value))
+            # main() has no other end. An error of the database goes out of this block, and the test fails.
+            with contextlib.suppress(self.EndOfTestError):
+                taskrunner_main.main()
+        return logged
+
+    def test_a_refused_connection_does_not_stop_the_main_loop(self) -> None:
+        refused = OperationalError(2002, "Can't connect to server on 'localhost'")
+        status = mock.Mock(side_effect=refused)
+        nexttask = mock.Mock(side_effect=refused)
+
+        logged = self.run_main(passes=50, write_status=status, next_task=nexttask)
+
+        assert status.call_count >= 1, "the status file was not tried"
+        assert nexttask.call_count == 50, "a pass did not look for a task"
+        # the outage lasts, and the log gets the first error of each kind and not one line each pass
+        errors = [line for line in logged if "Can't connect" in line]
+        assert len(errors) == 2, errors
+        assert any(line.startswith("ERROR: could not write the status file") for line in errors), errors
+        assert any(line.startswith("ERROR: could not read the queue") for line in errors), errors
+
+    def test_the_free_slot_takes_a_task_when_the_database_answers_again(self) -> None:
+        user = User.objects.create_user(username="loop", email="loop@example.com", password=None)
+        task = Task.objects.create(user=user, ra=1.0, dec=2.0)
+        from django.db import InterfaceError
+
+        answers: list[t.Any] = [OperationalError("gone away"), InterfaceError("closed"), task]
+
+        def nexttask(*_args: t.Any) -> Task | None:
+            answer = answers.pop(0) if answers else None
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        proc = mock.Mock(exitcode=None)
+        with mock.patch.object(taskrunner_main, "start_in_slot", return_value=proc) as start:
+            self.run_main(passes=5, write_status=mock.Mock(), next_task=nexttask)
+
+        start.assert_called_once()
+        assert start.call_args.args[:2] == (task, 0), start.call_args
+
+    def test_a_repeated_error_goes_to_the_log_at_an_interval(self) -> None:
+        logged: list[str] = []
+        now = [0.0]
+        log = taskrunner_main.RepeatedErrorLog(logged.append, interval=60.0, clock=lambda: now[0])
+
+        for second in range(125):
+            now[0] = float(second)
+            log("ERROR: the database refused the connection")
+
+        assert logged == [
+            "ERROR: the database refused the connection",
+            "ERROR: the database refused the connection (59 errors since the last log line)",
+            "ERROR: the database refused the connection (59 errors since the last log line)",
+        ], logged
 
 
 class MpcNameCharacterTests(TestCase):
@@ -6281,6 +6876,108 @@ class TaskRunnerEmailTests(TestCase):
 
         assert any("could not send email" in line for line in logged), logged
 
+    def test_a_transient_send_failure_leaves_the_batch_to_the_maintenance(self) -> None:
+        # The marker of the batch is set before the send. The maintenance sends only the batches
+        # with no marker, and thus the email of a batch with a kept marker never goes.
+        import smtplib
+
+        errors: list[Exception] = [
+            smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+            TimeoutError("timed out"),
+            ConnectionRefusedError(61, "Connection refused"),
+            smtplib.SMTPResponseException(421, b"Service not available"),
+            smtplib.SMTPRecipientsRefused({"m@example.com": (450, b"Mailbox busy")}),
+            smtplib.SMTPAuthenticationError(535, b"Authentication failed"),
+        ]
+        for error in errors:
+            with self.subTest(error=repr(error)):
+                Task.objects.all().delete()
+                django_mail.outbox.clear()
+                first = self.make_batch_task(finished=True)
+                # a marker that a different call set: this call must not remove it
+                earlier = self.make_batch_task(finished=True)
+                Task.objects.filter(pk=earlier.pk).update(email_sent=True)
+                finishing = self.make_batch_task(finished=True)
+                logged: list[str] = []
+
+                with mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=error):
+                    sent = taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
+
+                assert sent is False
+                assert any("could not send email" in line for line in logged), logged
+                marked = dict(Task.objects.values_list("pk", "email_sent"))
+                assert marked == {first.pk: False, earlier.pk: True, finishing.pk: False}, marked
+
+                assert taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None) == 1
+                assert len(django_mail.outbox) == 1, "the maintenance did not send the email again"
+
+    def test_an_attachment_that_went_does_not_stop_the_slot(self) -> None:
+        # The file can go between the check and the attachment. The error then stopped the slot
+        # process with the marker set, and the email never went.
+        finishing = self.make_batch_task(finished=True)
+        logged: list[str] = []
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(taskrunner_main.settings, "RESULTS_DIR", Path(tmpdir)),
+            mock.patch.object(taskrunner_main.EmailMessage, "attach_file", side_effect=FileNotFoundError(2, "gone")),
+        ):
+            Path(tmpdir, taskrunner_main.jobfilename(finishing.id, ".txt")).write_text("###MJD uJy\n", encoding="utf-8")
+            sent = taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
+
+        assert sent is False
+        assert not django_mail.outbox
+        assert any("could not send email" in line for line in logged), logged
+        assert Task.objects.get(pk=finishing.pk).email_sent is False, "the maintenance does not try again"
+
+    def test_a_permanent_refusal_is_not_sent_again(self) -> None:
+        # each new try gets the same refusal, and the maintenance runs each hour
+        import smtplib
+
+        for error in (
+            smtplib.SMTPRecipientsRefused({"m@example.com": (550, b"No such user")}),
+            smtplib.SMTPDataError(552, b"Message size exceeds the limit"),
+        ):
+            with self.subTest(error=repr(error)):
+                Task.objects.all().delete()
+                finishing = self.make_batch_task(finished=True)
+                logged: list[str] = []
+
+                with mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=error) as send:
+                    taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
+                    taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None)
+
+                assert send.call_count == 1, send.call_count
+                assert Task.objects.get(pk=finishing.pk).email_sent is True
+                assert any("could not send email" in line for line in logged), logged
+
+    def test_the_email_does_not_list_a_task_that_its_user_deleted(self) -> None:
+        # a deleted finished task stays as an archived row, with its comment and a link to a page
+        # that does not show it
+        from atlasserver.taskrunner import main as taskrunner_main
+
+        deleted = Task.objects.create(
+            user=self.user,
+            ra=3.0,
+            dec=4.0,
+            timestamp=self.stamp,
+            send_email=True,
+            finishtimestamp=timezone.now(),
+            comment="secret note",
+        )
+        deleted.delete()
+        assert Task.objects.get(pk=deleted.pk).is_archived
+        finishing = self.make_batch_task(finished=True)
+        logged: list[str] = []
+
+        taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
+
+        body = str(django_mail.outbox[0].body)
+        assert f"Task {finishing.id}:" in body, body
+        assert f"Task {deleted.id}:" not in body, body
+        assert "secret note" not in body, body
+        assert "containing 1 tasks" in " ".join(logged), logged
+
 
 class LogoutTests(TestCase):
     def setUp(self) -> None:
@@ -6342,6 +7039,167 @@ class ApiGuideTests(TestCase):
         deleteat = block.index("s.delete(task_url")
         assert block.index("raise_for_status()") < deleteat, "the delete is not after the download check"
         assert block.index("f.write(textdata)") < deleteat, "the delete is not after the result is saved"
+
+    @staticmethod
+    def example_sources() -> dict[str, str]:
+        """Return the two API examples: the script in static/ and the code blocks of the guide.
+
+        The blocks of the guide run as one script, from the imports to the download.
+        """
+        import html as htmlmodule
+
+        page = Path(settings.BASE_DIR, "atlasserver/forcephot/templates/apiguide.html").read_text(encoding="utf-8")
+        blocks = [
+            htmlmodule.unescape(block)
+            for block in re.findall(r"<pre[^>]*><code>(.*?)</code></pre>", page, flags=re.DOTALL)
+        ]
+        lastblock = next(index for index, block in enumerate(blocks) if "s.delete(task_url" in block)
+        return {
+            "apiexample.py": Path(settings.BASE_DIR, "static/apiexample.py").read_text(encoding="utf-8"),
+            "apiguide.html": "\n".join(blocks[: lastblock + 1]),
+        }
+
+    @staticmethod
+    def run_example(source: str, responses: dict[str, list[t.Any]]) -> tuple[t.Any, list[float], int]:
+        """Run an API example against a fake requests module.
+
+        `responses` gives the answers to each HTTP method in order. The last answer repeats.
+        Return the exit status (0 for a normal end), the sleep times, and the number of requests.
+        """
+        import types
+
+        calls = dict.fromkeys(responses, 0)
+
+        def respond(method: str) -> t.Any:
+            answers = responses[method]
+            answer = answers[min(calls[method], len(answers) - 1)]
+            calls[method] += 1
+            return answer
+
+        class Session:
+            def __enter__(self) -> t.Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+            def post(self, *_args: object, **_kwargs: object) -> t.Any:
+                return respond("POST")
+
+            def get(self, *_args: object, **_kwargs: object) -> t.Any:
+                return respond("GET")
+
+            def delete(self, *_args: object, **_kwargs: object) -> t.Any:
+                return respond("DELETE")
+
+        fakerequests = types.ModuleType("requests")
+        fakerequests.__dict__.update(Session=Session, post=lambda *_args, **_kwargs: respond("POST"))
+
+        sleeps: list[float] = []
+        status: t.Any = 0
+        # Only the entry of requests changes. mock.patch.dict(sys.modules) also removes the
+        # modules that the example imports, and numpy cannot load a second time in one process.
+        realrequests = sys.modules.get("requests")
+        sys.modules["requests"] = fakerequests
+        try:
+            with (
+                tempfile.TemporaryDirectory() as workdir,
+                contextlib.chdir(workdir),
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.dict(os.environ),
+                mock.patch("time.sleep", side_effect=sleeps.append),
+            ):
+                # with no stored token, the script logs in first, as the guide does
+                os.environ.pop("ATLASFORCED_SECRET_KEY", None)
+                try:
+                    exec(compile(source, "example", "exec"), {"__name__": "__main__"})  # noqa: S102
+                except SystemExit as exc:
+                    status = exc.code
+        finally:
+            if realrequests is None:
+                del sys.modules["requests"]
+            else:
+                sys.modules["requests"] = realrequests
+        return status, sleeps, sum(calls.values())
+
+    @staticmethod
+    def fake_response(status: int, body: t.Any = None, headers: dict[str, str] | None = None) -> t.Any:
+        import types
+
+        def raise_for_status() -> None:
+            if status >= 400:
+                msg = f"HTTP {status}"
+                raise RuntimeError(msg)
+
+        return types.SimpleNamespace(
+            status_code=status,
+            headers=headers or {},
+            text=body if isinstance(body, str) else json.dumps(body),
+            json=lambda: body,
+            raise_for_status=raise_for_status,
+        )
+
+    def example_responses(self, polls: list[t.Any]) -> dict[str, list[t.Any]]:
+        """Answer a login, a submission, the given polls, then a finished task and its result."""
+        taskbody = {"id": 5, "timestamp": "2026-01-01T00:00:00Z", "starttimestamp": None}
+        taskbody |= {"finishtimestamp": None, "error_msg": None, "result_url": None}
+        finished = taskbody | {
+            "starttimestamp": "2026-01-01T00:01:00Z",
+            "finishtimestamp": "2026-01-01T00:02:00Z",
+            "result_url": "https://example.com/result.txt",
+        }
+        return {
+            "POST": [
+                self.fake_response(200, {"token": "secrettoken"}),
+                self.fake_response(201, {"url": "https://example.com/queue/5/"}),
+            ],
+            "GET": [
+                *polls,
+                self.fake_response(200, finished),
+                self.fake_response(200, "###MJD m\n59000.0 18.0\n"),
+            ],
+            "DELETE": [self.fake_response(204, "")],
+        }
+
+    def test_the_examples_wait_and_poll_again_after_a_throttle_or_a_server_error(self) -> None:
+        throttled = self.fake_response(429, {"detail": "Request was throttled."}, {"Retry-After": "7"})
+        servererror = self.fake_response(503, "<html>Service Unavailable</html>")
+
+        for name, source in self.example_sources().items():
+            with self.subTest(example=name):
+                status, sleeps, _ = self.run_example(source, self.example_responses([throttled, servererror]))
+
+                assert status == 0, f"the example stopped with status {status!r}"
+                assert 7 in sleeps, "the example did not wait for the time that Retry-After gives"
+
+    def test_the_examples_give_up_after_many_server_errors_in_a_row(self) -> None:
+        servererror = self.fake_response(500, "<html>Server Error</html>")
+        responses = self.example_responses([])
+        responses["GET"] = [servererror]
+
+        for name, source in self.example_sources().items():
+            with self.subTest(example=name):
+                status, _, requestcount = self.run_example(source, responses)
+
+                assert status == 1, f"the example stopped with status {status!r}"
+                assert requestcount < 100, "the example did not give up"
+
+    def test_the_examples_exit_with_an_error_status_on_an_error(self) -> None:
+        refused = self.fake_response(400, {"detail": "Bad request."})
+        notfound = self.fake_response(404, {"detail": "Not found."})
+        loggedin = self.fake_response(200, {"token": "secrettoken"})
+
+        for name, source in self.example_sources().items():
+            for error, postanswers in (("login", [refused]), ("submit", [loggedin, refused])):
+                responses = self.example_responses([])
+                responses["POST"] = postanswers
+                with self.subTest(example=name, error=error):
+                    status, _, _ = self.run_example(source, responses)
+                    assert status == 1, f"the example stopped with status {status!r}"
+
+            with self.subTest(example=name, error="poll"):
+                status, _, _ = self.run_example(source, self.example_responses([notfound]))
+                assert status == 1, f"the example stopped with status {status!r}"
 
 
 class ContentNegotiationTests(TestCase):
@@ -6607,6 +7465,69 @@ class CallbackUrlResolutionTests(TestCase):
                 release.set()
 
         assert resolve.call_count == 1, f"{resolve.call_count} resolver threads for one stuck host"
+
+    def submit_with_callback(self) -> t.Any:
+        return self.client.post(
+            reverse("task-list"),
+            data=json.dumps({"ra": 1.0, "dec": 2.0, "callback_url": "https://slow.example.com/hook"}),
+            content_type="application/json",
+            HTTP_ACCEPT="application/json",
+        )
+
+    def test_a_user_whose_resolves_time_out_is_refused_without_a_resolve(self) -> None:
+        # Each timeout holds a web worker. One account must not hold all the workers.
+        self.client.force_login(self.user)
+        caches["throttle"].clear()
+        self.addCleanup(caches["throttle"].clear)
+        release = threading.Event()
+
+        def stuck(*args: t.Any, **kwargs: t.Any) -> t.Any:
+            release.wait(5)
+            return []
+
+        with (
+            mock.patch("socket.getaddrinfo", side_effect=stuck) as resolve,
+            mock.patch.object(webhooks, "CALLBACK_RESOLVE_TIMEOUT_SECONDS", 0.1),
+            mock.patch.object(webhooks, "_resolver_slots", threading.BoundedSemaphore(8)),
+        ):
+            try:
+                for _ in range(webhooks.CALLBACK_RESOLVE_TIMEOUT_LIMIT):
+                    timedout = self.submit_with_callback()
+                    assert timedout.status_code == 400, timedout.content
+                    assert "could not be resolved within" in timedout.content.decode(), timedout.content
+                resolves = resolve.call_count
+
+                refused = self.submit_with_callback()
+            finally:
+                release.set()
+
+        assert resolves == webhooks.CALLBACK_RESOLVE_TIMEOUT_LIMIT, resolves
+        assert refused.status_code == 400, refused.content
+        assert "too many callback URLs" in refused.content.decode(), refused.content
+        assert resolve.call_count == resolves, "a user over the budget started a resolve"
+        assert not Task.objects.filter(user=self.user).exists()
+
+    def test_full_resolver_slots_refuse_at_once_and_spend_no_budget(self) -> None:
+        # The threads of other users can hold the slots, so this refusal is not a timeout of this user.
+        self.client.force_login(self.user)
+        caches["throttle"].clear()
+        self.addCleanup(caches["throttle"].clear)
+        slots = threading.BoundedSemaphore(1)
+        slots.acquire()
+
+        with (
+            mock.patch("socket.getaddrinfo") as resolve,
+            mock.patch.object(webhooks, "_resolver_slots", slots),
+        ):
+            started = time.monotonic()
+            responses = [self.submit_with_callback() for _ in range(webhooks.CALLBACK_RESOLVE_TIMEOUT_LIMIT + 1)]
+            elapsed = time.monotonic() - started
+
+        assert elapsed < 1.0, f"{len(responses)} refusals took {elapsed:.1f}s"
+        for response in responses:
+            assert response.status_code == 400, response.content
+            assert "could not be resolved within" in response.content.decode(), response.content
+        resolve.assert_not_called()
 
 
 @override_settings(DEBUG=False)
@@ -6880,6 +7801,41 @@ class QueuePositionsEndpointTests(TestCase):
         data = self.client.get(reverse("queuepositions")).json()
 
         assert list(data["queuepositions"]) == [str(queued.id)]
+
+    def test_a_renumbering_between_two_reads_gives_no_negative_position(self) -> None:
+        """MariaDB reads each statement of a READ COMMITTED transaction from a new snapshot.
+
+        A renumbering can thus commit after a read of the offset and before the read of the
+        positions. The mock commits such a renumbering: the task moves in front of the old front.
+        """
+        mine = Task.objects.create(user=self.user, ra=1.0, dec=2.0, queuepos_relative=6)
+        Task.objects.create(user=self.other, ra=1.0, dec=2.0, queuepos_relative=5)
+        self.client.force_login(self.user)
+        real_min = Task.min_queuepos_relative
+
+        def renumber_after_the_read() -> int:
+            offset = real_min()
+            Task.objects.filter(id=mine.id).update(queuepos_relative=4)
+            return offset
+
+        with mock.patch.object(Task, "min_queuepos_relative", side_effect=renumber_after_the_read):
+            data = self.client.get(reverse("queuepositions")).json()
+
+        position = data["queuepositions"][str(mine.id)]
+        assert position >= 0, data
+        # the offset and the position come from one snapshot
+        assert position + data["queueoffset"] == Task.objects.get(id=mine.id).queuepos_relative, data
+
+    def test_a_front_that_is_newer_than_the_row_gives_position_zero(self) -> None:
+        """The task list reads the front of the queue and the rows in two statements.
+
+        A renumbering between them makes the front larger than the position of a row.
+        """
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0, queuepos_relative=4)
+
+        assert task.queuepos_from(5) == 0
+        assert task.queuepos_from(4) == 0
+        assert task.queuepos_from(1) == 3
 
     def test_is_cheaper_than_the_task_list(self) -> None:
         for _ in range(6):
@@ -7808,6 +8764,15 @@ class AtlasCommandTests(TestCase):
         task = self.make_task(ra=None, dec=None, mpc_name="Makemake", mjd_min=59000.4, mjd_max=59100.6)
         command = self.ssostack_command(task)
         assert "stack_rock.sh 'Makemake' 59000 59101" in command, command
+
+    def test_ssostack_mjd_range_contains_the_requested_range(self) -> None:
+        # a rounding to the nearest day can remove up to half a day at each end of the range
+        task = self.make_task(ra=None, dec=None, mpc_name="Makemake", mjd_min=59000.6, mjd_max=59100.4)
+        assert "stack_rock.sh 'Makemake' 59000 59101 " in self.ssostack_command(task)
+
+        task = self.make_task(ra=None, dec=None, mpc_name="Makemake", mjd_min=None, mjd_max=None)
+        with mock.patch.object(taskrunner_main, "mjdnow", return_value=60000.2):
+            assert "stack_rock.sh 'Makemake' 0 60001 " in self.ssostack_command(task)
 
     def test_ssostack_site_list_is_a_single_shell_word(self) -> None:
         # the whole command is handed to one remote shell, so escaped quotes would leave literal
@@ -8876,6 +9841,43 @@ class ProcessTimeoutTests(TestCase):
         msg = "the process handle is still open, so the child was never reaped"
         raise AssertionError(msg)
 
+    def test_a_process_that_dies_reports_neither_success_nor_a_timeout(self) -> None:
+        # a child that a signal or an error ends can leave a truncated PDF, or no PDF from a good
+        # data file. Neither of them is a result of the data file.
+        assert misc.run_process_with_timeout(Process(target=os._exit, args=(1,)), timeout=30.0) is None
+
+    def test_a_plotter_error_leaves_no_output_file(self) -> None:
+        # the plotter can raise after it wrote a part of the PDF, and that part must not go public
+        from atlasserver import plot_atlas_fp
+
+        def partial_plot(outputpath: Path, error: Exception) -> mock.Mock:
+            def plot() -> None:
+                outputpath.write_bytes(b"%PDF-1.4 truncated")
+                raise error
+
+            return mock.Mock(plot=plot)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            outputpath = Path(tmpdir, "job00001.pdf")
+
+            with mock.patch.object(
+                plot_atlas_fp, "plotter", side_effect=lambda **_kwargs: partial_plot(outputpath, ValueError("no rows"))
+            ):
+                misc.make_pdf_plot_worker(Path(tmpdir, "job00001.txt"), 1, outputpath)
+            assert not outputpath.exists(), "the part of the PDF stayed after a plotter error"
+
+            # a full disk is not a property of the data file, so the child must not exit with 0
+            raised = False
+            with mock.patch.object(
+                plot_atlas_fp, "plotter", side_effect=lambda **_kwargs: partial_plot(outputpath, OSError("disk"))
+            ):
+                try:
+                    misc.make_pdf_plot_worker(Path(tmpdir, "job00001.txt"), 1, outputpath)
+                except OSError:
+                    raised = True
+            assert raised, "the worker hid an OSError, so the child exits with 0"
+            assert not outputpath.exists(), "the part of the PDF stayed after an OSError"
+
 
 def matplotlib_accepts(path: Path) -> bool:
     """Whether matplotlib would infer a usable format from this filename.
@@ -9018,6 +10020,70 @@ class PdfPlotViewTests(TestCase):
             self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
         assert len(renders) == 2, renders
+
+    def test_an_empty_render_is_not_published(self) -> None:
+        # the web server serves a zero-byte PDF at the public path for ever, and no request renders it again
+        def render_empty(**kwargs: t.Any) -> bool:
+            kwargs["outputpath"].touch()
+            return True
+
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_empty):
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+            assert not pdfpath.exists(), "the view published the empty render"
+            leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
+
+        assert response.status_code == 404, response.status_code
+        assert not leftovers, leftovers
+
+    def test_a_render_that_died_publishes_nothing_and_waits_only_a_short_time(self) -> None:
+        """A child that a signal ended (for example the OOM killer) says nothing about the data file.
+
+        The 24-hour record of a failed render would then refuse a good data file for a day. No
+        record at all would start a new render on each anonymous request.
+        """
+
+        def render_and_die(**kwargs: t.Any) -> None:
+            kwargs["outputpath"].write_bytes(b"%PDF-1.4 truncated")
+
+        cache = caches["taskderived"]
+        with (
+            self.result_file(),
+            mock.patch.object(views, "make_pdf_plot", side_effect=render_and_die),
+            mock.patch.object(cache, "set", wraps=cache.set) as cacheset,
+            self.assertLogs("atlasserver", level="WARNING") as logs,
+        ):
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+            assert not pdfpath.exists(), "the view published the render of a child that died"
+
+        assert response.status_code == 404, response.status_code
+        cacheset.assert_called_once_with(
+            misc.pdfplot_failed_cachekey(self.task.id), True, timeout=views.PDF_PLOT_DIED_SECONDS
+        )
+        assert views.PDF_PLOT_DIED_SECONDS < views.PDF_PLOT_FAILURE_SECONDS
+        assert any("died" in line for line in logs.output), logs.output
+
+    def test_a_task_deleted_during_the_render_gets_no_pdf(self) -> None:
+        """Task.delete removes the files before the render ends, and the web server serves results without Django.
+
+        A rename after the delete would publish the plot of a deleted task at its static path.
+        """
+
+        def render_then_delete(**kwargs: t.Any) -> bool:
+            kwargs["outputpath"].write_bytes(b"%PDF-1.4 complete")
+            Task.objects.get(id=self.task.id).delete()
+            return True
+
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_then_delete):
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+            assert not pdfpath.exists(), "the view published the plot of a deleted task"
+            leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
+
+        assert response.status_code == 404, response.status_code
+        assert not leftovers, leftovers
+        assert not caches["taskderived"].get(misc.pdfplot_failed_cachekey(self.task.id))
 
     def test_a_stack_request_gets_no_render_and_no_plot_url(self) -> None:
         # the data file of a stack request is the output of the stack script, not a light curve
@@ -9173,6 +10239,27 @@ class RegistrationVerificationTests(TestCase):
 
         assert response.status_code == 200
         assert "on its way" in response.content.decode()
+
+    def test_resend_is_rate_limited_per_client_address(self) -> None:
+        # Each posted address writes one entry to the throttle cache. A full cache deletes a third
+        # of all its entries at random, and these include the login-failure counters.
+        # The counter of the client address is common to each test that posts from 127.0.0.1.
+        self.addCleanup(caches["throttle"].clear)
+        limit = views.RESEND_VERIFICATION_WINDOW_LIMIT
+        for number in range(limit):
+            response = self.client.post(reverse("resend_verification"), {"email": f"probe{number}@example.com"})
+            assert response.status_code == 200, response.status_code
+
+        with mock.patch.object(views, "take_send_permit", wraps=views.take_send_permit) as permit:
+            blocked = self.client.post(reverse("resend_verification"), {"email": "onemore@example.com"})
+
+        assert blocked.status_code == 429, blocked.status_code
+        assert blocked["Retry-After"] == str(int(views.RESEND_VERIFICATION_WINDOW_SECONDS))
+        assert "on its way" not in blocked.content.decode()
+        assert "Too many verification requests" in blocked.content.decode()
+        permit.assert_not_called()
+        emailkey = hashlib.sha256(b"onemore@example.com").hexdigest()
+        assert caches["throttle"].get(f"resendverification-{emailkey}") is None
 
     def test_the_registration_window_does_not_restart_on_each_attempt(self) -> None:
         """A fixed window, not a rolling one.
@@ -10025,6 +11112,128 @@ class ApiTokenPageTests(TestCase):
         self.client.post(reverse("apitoken"), data={"action": "regenerate"})
         assert Token.objects.get(user=self.other).key == otherkey, "another user's token was replaced"
 
+    def test_the_page_says_that_a_password_change_deletes_the_token(self) -> None:
+        content = self.client.get(reverse("apitoken")).content.decode()
+
+        assert "A change or a reset of your password deletes the token." in content
+
+
+class ApiTokenPasswordChangeTests(TestCase):
+    """The API token has no expiry, so a change or a reset of the password deletes it.
+
+    A new hash that a login writes after a change of the hasher is not a change of the password.
+    """
+
+    oldpassword = "the-old-password-123"
+    newpassword = "a-new-password-for-the-test"
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="tokenowner", email="owner@example.com", password=self.oldpassword
+        )
+        self.other = User.objects.create_user(username="bystander", email="by@example.com", password=self.oldpassword)
+        self.token = Token.objects.create(user=self.user)
+        self.othertoken = Token.objects.create(user=self.other)
+        caches["throttle"].clear()
+        self.addCleanup(caches["throttle"].clear)
+
+    def assert_token_deleted(self) -> None:
+        assert not Token.objects.filter(user=self.user).exists(), "the token survived the new password"
+        assert Token.objects.filter(pk=self.othertoken.pk).exists(), "the token of another user was deleted"
+
+    def assert_token_kept(self) -> None:
+        assert Token.objects.filter(pk=self.token.pk).exists(), "the token was deleted"
+
+    def test_the_password_change_page_deletes_the_token(self) -> None:
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("password_change"),
+            {"old_password": self.oldpassword, "new_password1": self.newpassword, "new_password2": self.newpassword},
+        )
+
+        assert response.status_code == 302, response.status_code
+        self.assert_token_deleted()
+
+    def test_a_password_reset_deletes_the_token(self) -> None:
+        from django.contrib.auth.tokens import default_token_generator
+        from django.utils.encoding import force_bytes
+        from django.utils.http import urlsafe_base64_encode
+
+        uidb64 = urlsafe_base64_encode(force_bytes(self.user.pk))
+        link = reverse(
+            "password_reset_confirm",
+            kwargs={"uidb64": uidb64, "token": default_token_generator.make_token(self.user)},
+        )
+        # Django moves the token from the URL to the session, and redirects to a URL without it.
+        setpasswordurl = self.client.get(link)["Location"]
+
+        response = self.client.post(
+            setpasswordurl, {"new_password1": self.newpassword, "new_password2": self.newpassword}
+        )
+
+        assert response.status_code == 302, response.status_code
+        self.user.refresh_from_db()
+        assert self.user.check_password(self.newpassword)
+        self.assert_token_deleted()
+
+    def test_the_admin_password_change_of_another_account_deletes_the_token(self) -> None:
+        admin_user = User.objects.create_superuser(username="root", email="root@example.com", password=self.oldpassword)
+        self.client.force_login(admin_user)
+
+        response = self.client.post(
+            reverse("admin:auth_user_password_change", args=[self.user.pk]),
+            {"password1": self.newpassword, "password2": self.newpassword, "usable_password": "true"},
+        )
+
+        assert response.status_code == 302, response.content
+        self.assert_token_deleted()
+
+    def test_the_admin_password_change_of_the_own_account_deletes_the_token(self) -> None:
+        self.user.is_staff = True
+        self.user.save()
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("admin:password_change"),
+            {"old_password": self.oldpassword, "new_password1": self.newpassword, "new_password2": self.newpassword},
+        )
+
+        assert response.status_code == 302, response.content
+        self.assert_token_deleted()
+
+    def test_set_password_and_save_deletes_the_token(self) -> None:
+        # for example, manage.py changepassword
+        self.user.set_password(self.newpassword)
+        self.user.save()
+
+        self.assert_token_deleted()
+
+    def test_a_save_with_no_new_password_keeps_the_token(self) -> None:
+        self.user.email = "moved@example.com"
+        self.user.save()
+        self.client.login(username="tokenowner", password=self.oldpassword)
+
+        self.assert_token_kept()
+
+    def test_a_new_hash_from_a_login_keeps_the_token(self) -> None:
+        # The stored hash is from MD5PasswordHasher. With PBKDF2PasswordHasher first in the list,
+        # the login writes a new PBKDF2 hash of the same password.
+        assert self.user.password.startswith("md5$"), self.user.password
+
+        with override_settings(
+            PASSWORD_HASHERS=[
+                "django.contrib.auth.hashers.PBKDF2PasswordHasher",
+                "django.contrib.auth.hashers.MD5PasswordHasher",
+            ]
+        ):
+            loggedin = self.client.login(username="tokenowner", password=self.oldpassword)
+
+        assert loggedin
+        self.user.refresh_from_db()
+        assert self.user.password.startswith("pbkdf2_sha256$"), "the login wrote no new hash"
+        self.assert_token_kept()
+
 
 class ReadThrottleTests(TestCase):
     """GET used to return True unconditionally, so reads were entirely unlimited.
@@ -10479,6 +11688,22 @@ class FailedLoginBudgetTests(TestCase):
 
         assert viapage.status_code == 429, viapage.status_code
         assert "_auth_user_id" not in self.client.session
+
+    def test_the_api_refusals_send_a_retry_after(self) -> None:
+        # the same header as the refusal of the login page
+        with mock.patch.object(throttles, "LOGIN_FAILURE_LIMIT", 3):
+            for _ in range(3):
+                self.client.post(reverse("login"), {"username": "guessed", "password": "wrong"})
+
+            viaheader = self.client.get(
+                reverse("task-list"), HTTP_ACCEPT="application/json", HTTP_AUTHORIZATION=self.basic("pw12345678")
+            )
+            viatoken = self.client.post(reverse("api-token-auth"), {"username": "guessed", "password": "pw12345678"})
+
+        for response in (viaheader, viatoken):
+            assert response.status_code == 429, response.status_code
+            assert response["Retry-After"] == str(int(throttles.LOGIN_FAILURE_WINDOW_SECONDS)), response.headers
+            assert response.json()["detail"].startswith(throttles.LOGIN_LIMIT_MESSAGE), response.content
 
 
 class SendPermitTests(SimpleTestCase):
@@ -11480,9 +12705,10 @@ class RequestCostTests(TestCase):
                 offsets = [q["sql"] for q in queries if "MIN(" in q["sql"].upper() and "queuepos_relative" in q["sql"]]
                 assert len(offsets) == 1, f"{len(offsets)} queue-offset aggregates for one request"
 
-    def test_a_submission_counts_the_queued_tasks_once(self) -> None:
-        # create() counts them for its limit and perform_create needed the same count for
-        # userqueuedtasks_on_submit; the count is made once and handed over
+    def test_a_submission_counts_the_queued_tasks_twice(self) -> None:
+        # create() counts them for its limit before the validation, with no lock. perform_create
+        # counts them again under the lock on the user row, because parallel submissions each
+        # pass the first count. The second count also gives userqueuedtasks_on_submit.
         with CaptureQueriesContext(connection) as queries:
             response = self.client.post(
                 reverse("task-list"),
@@ -11494,7 +12720,7 @@ class RequestCostTests(TestCase):
         assert response.status_code == 201, response.content
         # the count of the unfinished tasks, which filters on finishtimestamp
         counts = [q["sql"] for q in queries if "COUNT(" in q["sql"].upper() and "finishtimestamp" in q["sql"]]
-        assert len(counts) == 1, f"the user's unfinished tasks were counted {len(counts)} times"
+        assert len(counts) == 2, f"the user's unfinished tasks were counted {len(counts)} times"
         assert Task.objects.get(user=self.user).userqueuedtasks_on_submit == 0
 
     def test_image_links_are_looked_up_for_the_rows_that_can_have_them(self) -> None:
@@ -11800,6 +13026,34 @@ class InvalidCursorTests(TestCase):
 
         assert response.status_code == 404, response.content
 
+    def test_a_date_outside_the_range_of_a_datetime_answers_404(self) -> None:
+        # The conversion of each of these positions to UTC goes past year 9999 or before year 1.
+        for position in (b"9999-12-31T23:59:59-23:00", b"0001-01-01T00:00:00%2B23:00"):
+            for ordering in ("timestamp", "-timestamp"):
+                for reverse_flag in (b"", b"&r=1"):
+                    cursor = base64.b64encode(b"p=" + position + reverse_flag).decode()
+                    with self.subTest(position=position, ordering=ordering, reverse=reverse_flag):
+                        response = self.client.get(
+                            f"{reverse('task-list')}?ordering={ordering}&cursor={cursor}",
+                            HTTP_ACCEPT="application/json",
+                        )
+
+                        assert response.status_code == 404, response.content
+
+    def test_a_date_with_an_offset_still_pages(self) -> None:
+        # The position goes to the filter as UTC. A task at 12:00 UTC is after 13:00+02:00.
+        task = Task.objects.get(user=self.user)
+        task.timestamp = dt.datetime(2024, 1, 1, 12, 0, tzinfo=dt.UTC)
+        task.save(update_fields=["timestamp"])
+        cursor = base64.b64encode(b"p=2024-01-01T13:00:00%2B02:00").decode()
+
+        response = self.client.get(
+            f"{reverse('task-list')}?ordering=timestamp&cursor={cursor}", HTTP_ACCEPT="application/json"
+        )
+
+        assert response.status_code == 200, response.content
+        assert [row["id"] for row in response.json()["results"]] == [task.id], response.content
+
 
 class ImageRequestOfAnUnfinishedTaskTests(TestCase):
     """The 404 the schema documents, where a redirect read the same as a created request."""
@@ -11873,6 +13127,36 @@ class UserDeletionReclaimsFilesTests(TestCase):
 
         assert not Task.objects.filter(id=task.id).exists()
 
+    def test_the_task_rows_are_locked_before_the_files_go(self) -> None:
+        # a PDF render publishes its file only while the row of its task is live, under a lock on
+        # that row. Without the same lock here, the render can publish after the files went.
+        user = User.objects.create_user(username="lockleaver", email="ll@example.com", password=None)
+        other = User.objects.create_user(username="lockother", email="lo@example.com", password=None)
+        task = Task.objects.create(user=user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        child = Task.objects.create(user=other, ra=1.0, dec=2.0, request_type="IMGZIP", parent_task=task)
+        events: list[str] = []
+        real_select_for_update = models.QuerySet.select_for_update
+
+        def record(queryset: models.QuerySet, *args: t.Any, **kwargs: t.Any) -> models.QuerySet:
+            events.append(queryset.model.__name__)
+            return real_select_for_update(queryset, *args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            override_settings(STATIC_ROOT=tmpdir),
+            mock.patch.object(models.QuerySet, "select_for_update", record),
+            mock.patch.object(Task, "delete_result_files", autospec=True) as deletefiles,
+            CaptureQueriesContext(connection) as queries,
+        ):
+            deletefiles.side_effect = lambda *_args, **_kwargs: events.append("files")
+            user.delete()
+
+        assert "Task" in events, events
+        assert events.index("Task") < events.index("files"), events
+        if connection.features.has_select_for_update:
+            lockedsql = [q["sql"] for q in queries if "FOR UPDATE" in q["sql"] and "forcephot_task" in q["sql"]]
+            assert any(str(task.id) in sql and str(child.id) in sql for sql in lockedsql), lockedsql
+
 
 class FluxAxisLimitsTests(SimpleTestCase):
     """The light curve axis range is ordered and contains the measurements."""
@@ -11926,6 +13210,35 @@ class NoDataTaskTests(TestCase):
         assert task.finishtimestamp is not None, "the task stays queued, so the runner will run it again"
         assert not sleep.called
         assert task.retry_after is None, "the runner took the retry path"
+
+    def test_a_stack_message_that_is_not_utf8_finishes_the_task(self) -> None:
+        # One byte that is not UTF-8 in the remote output raised UnicodeDecodeError. The slot
+        # process then ended, and the task started again with no limit.
+        user = User.objects.create_user(username="nostack", email="nostack@example.com", password=None)
+        task = Task.objects.create(user=user, mpc_name="Makemake", request_type="SSOSTACK", mjd_min=59000.0)
+        proc = mock.MagicMock(returncode=0)
+        proc.communicate.return_value = ("", "")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            resultsdir = Path(tmpdir, "results")
+
+            def download(copies: t.Any, *_args: t.Any) -> bool:
+                # the message of stack_rock.sh, and no image stack
+                Path(resultsdir, taskrunner_main.jobfilename(task.id, ".txt")).write_bytes(b"No images for Caf\xe9\n")
+                return True
+
+            with (
+                mock.patch.object(taskrunner_main.settings, "RESULTS_DIR", resultsdir),
+                mock.patch.object(taskrunner_main, "ssh_options", return_value=["-oControlPath=~/x/atlas-0"]),
+                mock.patch.object(taskrunner_main, "open_ssh_master", return_value=True),
+                mock.patch("subprocess.Popen", return_value=proc),
+                mock.patch.object(taskrunner_main, "task_exists", return_value=True),
+                mock.patch.object(taskrunner_main, "download_task_files", side_effect=download),
+            ):
+                resultfile, error_msg = taskrunner_main.runtask(task, logfunc=lambda _msg: None, slotid=0)
+
+        assert resultfile is not None
+        assert error_msg == "No images for Caf�", error_msg
 
 
 class ResultFileProblemTests(SimpleTestCase):
