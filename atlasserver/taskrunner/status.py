@@ -62,6 +62,11 @@ def read_status() -> tuple[dict[str, t.Any], float]:
     # this doubles as the check that the payload is an object at all: subscripting a JSON list,
     # string or number raises TypeError, which every caller catches with the rest
     written = dt.datetime.fromisoformat(status["written"])
+    # A time with no UTC offset is not a status that this version wrote. The subtraction below gives
+    # a TypeError for it also, but this check tells the type checkers that `written` has an offset.
+    if written.tzinfo is None:
+        msg = f"the status time has no UTC offset: {status['written']!r}"
+        raise TypeError(msg)
     return status, (dt.datetime.now(dt.UTC) - written).total_seconds()
 
 

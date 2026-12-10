@@ -47,7 +47,7 @@ dependencies = [
 dev = [
     "coverage>=7.6.0",
     "djangorestframework-stubs>=3.18.0",
-    # Not 6.1.3: with that version, pyrefly 1.5.2 gives a false bad-argument-type error for each
+    # Not 6.1.3: with that version, pyrefly 1.5.3 gives a false bad-argument-type error for each
     # expression in QuerySet.annotate and QuerySet.aggregate. mypy and ty accept the same code.
     "django-stubs[compatible-mypy]>=6.1.0,!=6.1.3",
     "mypy>=2.3.0",
