@@ -17,6 +17,6 @@
   "devDependencies": {
     "@testing-library/dom": "10.4.2",
     "esbuild": "0.28.2",
-    "jsdom": "31.0.1"
+    "jsdom": "31.1.0"
   }
 }
