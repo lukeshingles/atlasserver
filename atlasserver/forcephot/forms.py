@@ -170,7 +170,7 @@ class RegistrationForm(UserCreationForm[User]):
         return email
 
     # pyrefly: ignore [bad-override]
-    class Meta:  # ty: ignore[incompatible-attribute-override]
+    class Meta:
         model = get_user_model()
         fields = (
             "username",

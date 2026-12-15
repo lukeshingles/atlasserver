@@ -1316,18 +1316,18 @@ wheels = [
 
 [[package]]
 name = "mod-wsgi-httpd"
-version = "2.4.69.1"
+version = "2.4.72.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/c0/4e/8fa4e22332946ffd21916c6c363a3f6c1555cc17a7e25ef3d29ca9792d07/mod_wsgi_httpd-2.4.69.1.tar.gz", hash = "sha256:66ab81994142ee6492445e47854f96670181b416286066511a56637c9ade61e2", size = 15403841, upload-time = "2026-10-09T07:12:57.06Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1f/77/7a14136deccb591d03f9a0b1e541118ed4b77dc5e998b966c46fd4cf9b65/mod_wsgi_httpd-2.4.72.1.tar.gz", hash = "sha256:fb1c5aebdf6a7db0946dde3d1064291459852497cf63c5ccd3acf3bc464f8db2", size = 15728124, upload-time = "2026-12-13T21:59:57.109Z" }
 
 [[package]]
 name = "mod-wsgi-standalone"
-version = "6.1.1"
+version = "6.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mod-wsgi-httpd" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/92/0d/66d5cd3cee8c6652f39e52bab07a685ed3461d5fad800656caf7cee08dc5/mod_wsgi_standalone-6.1.1.tar.gz", hash = "sha256:a0497c410805daabe6af813ca803e649a820c91ec11d7d28ce46d2b4928bf593", size = 610307, upload-time = "2026-10-13T23:09:29.813Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/b7/8f0075e748ee997f333883de5e461507553509de8717a92b9574f312f3b8/mod_wsgi_standalone-6.1.2.tar.gz", hash = "sha256:5d99f9f670af415c50fbc124f91c26a33e06d9e9fddac42107d7af7dd9ad355c", size = 610734, upload-time = "2026-12-14T03:16:38.159Z" }
 
 [[package]]
 name = "multidict"
