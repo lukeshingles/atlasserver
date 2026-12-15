@@ -12,7 +12,8 @@
     </div>
 
     <p>An API token lets a script authenticate without your password. Pass it as an
-    <code>Authorization</code> header, as described in the <a href="{% url 'apiguide' %}">API guide</a>.</p>
+    <code>Authorization</code> header, as described in the <a href="{% url 'apiguide' %}">API guide</a>.
+    A change or a reset of your password deletes the token.</p>
 
     {% if justcreated %}
         <p class="alert alert-success">

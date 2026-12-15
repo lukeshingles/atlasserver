@@ -106,6 +106,11 @@ RECALC_MAX_INTERVAL_SECONDS: t.Final = 30.0
 # move of the task to its place in the fair share order.
 RECALC_CHECK_INTERVAL_SECONDS: t.Final = 2.0
 
+# The number of rows that one statement of calculate_queue_positions() locks. MariaDB changes an IN
+# list of 1000 values or more into a join (in_predicate_conversion_threshold). It can then lock
+# the rows in an order that is not the order of the ids.
+QUEUE_LOCK_BATCH_SIZE: t.Final = 500
+
 # How far back typical_runtime_seconds() looks. A day rather than the stats page's week: this
 # figure tells a waiting user how long their task will take, so it should follow current conditions
 # -- a slow night, a backlog, a change on the remote host -- rather than average them away.
@@ -213,24 +218,29 @@ def charge_usage(userid: int, seconds: float, when: dt.datetime | None = None) -
         return
 
 
-def decayed_usage(rows: "Iterable[tuple[int, dt.date, float, int]]", today: dt.date) -> dict[int, Usage]:
-    """Return the usage of each user from usage records (user id, day, seconds, tasks).
+def usage_weight(agedays: int) -> float:
+    """Return the weight that a usage record of this number of days ago has in the usage of a user.
 
     The record of today counts fully, and the record of USAGE_HALF_LIFE_DAYS ago counts half. The
     weight changes one time in a day, at the start of the day in UTC. The usage of a user is thus
     constant during a day if no attempt of the user ends, and the queue order does not move
     continuously.
     """
+    return 0.5 ** (agedays / USAGE_HALF_LIFE_DAYS)
+
+
+def decayed_usage(rows: Iterable[tuple[int, dt.date, float, int]], today: dt.date) -> dict[int, Usage]:
+    """Return the usage of each user from usage records (user id, day, seconds, tasks); see usage_weight."""
     totals: dict[int, list[float]] = {}
     for userid, day, seconds, tasks in rows:
-        weight = 0.5 ** ((today - day).days / USAGE_HALF_LIFE_DAYS)
+        weight = usage_weight((today - day).days)
         total = totals.setdefault(userid, [0.0, 0.0])
         total[0] += seconds * weight
         total[1] += tasks * weight
     return {userid: Usage(seconds, tasks) for userid, (seconds, tasks) in totals.items()}
 
 
-def usage_records() -> "models.QuerySet[UsageDay]":
+def usage_records() -> models.QuerySet[UsageDay]:
     """Return the usage records that the usage of a user includes."""
     firstday = utcnow().date() - dt.timedelta(days=USAGE_RETENTION_DAYS)
     return UsageDay.objects.filter(day__gte=firstday)
@@ -264,7 +274,7 @@ def new_account_userids() -> set[int]:
     return set(get_user_model().objects.filter(date_joined__gt=joinedafter).values_list("pk", flat=True))
 
 
-def new_account_usage(usage: "Mapping[int, Usage]") -> float:
+def new_account_usage(usage: Mapping[int, Usage]) -> float:
     """Return the lowest usage that a new account has in the queue order, in seconds.
 
     This is the median usage of the users who have a usage record. A new account is thus before
@@ -275,7 +285,7 @@ def new_account_usage(usage: "Mapping[int, Usage]") -> float:
     return statistics.median(own.seconds for own in usage.values()) if usage else 0.0
 
 
-def expected_task_seconds(usage: "Mapping[int, Usage]") -> "Callable[[int], float]":
+def expected_task_seconds(usage: Mapping[int, Usage]) -> Callable[[int], float]:
     """Return the function that gives the expected run time of one task of a user, in seconds.
 
     The queue order charges a user this time for each task of the user in a slot, and it puts
@@ -309,7 +319,7 @@ def request_recalc() -> None:
 
     Cheaper than renumbering here: calculate_queue_positions() locks every queued row, so calling
     it inline made a submission wait for the whole queue and serialised concurrent submitters
-    behind one another. The runner already polls this table twice a second, and it is the only
+    behind one another. The task runner already polls this table twice a second, and it is the only
     process that changes which task is running, so it is the natural owner of the ordering.
     """
     cache = caches["default"]
@@ -347,10 +357,10 @@ def next_queuepos_relative() -> int:
 def typical_runtime_seconds() -> dict[str, float]:
     """Return the median recent run time, in seconds, of each request type that has enough samples.
 
-    This is what the queue page multiplies by the number of tasks ahead to estimate a wait, so it
-    lives here beside the position numbering it is read with rather than in the web layer: it takes
-    no request, answers a question about how fast the queue drains, and the runner can import this
-    module without pulling in DRF and the rest of the web stack (see the note at the top of it).
+    The queue page multiplies this value by the number of tasks ahead to estimate a wait. The page
+    reads it with the queue positions, so this function is here and not in the web layer. It takes
+    no request, and it tells how fast the queue drains. The task runner can import this module
+    without DRF and the rest of the web stack (see the note at the top of the module).
 
     Keyed by request type because they are not comparable: an IMGZIP request retrieves up to a
     thousand images where an FP task fits one light curve, so a single figure across both would
@@ -425,7 +435,7 @@ def clear_typical_runtime_memo() -> None:
 
 
 def calculate_queue_positions(
-    usage: "Mapping[int, Usage] | None" = None, running_taskids: "Collection[int] | None" = None
+    usage: Mapping[int, Usage] | None = None, running_taskids: Collection[int] | None = None
 ) -> None:
     """Assign each task that waits its position, which is the order in which the task runner starts the tasks.
 
@@ -501,7 +511,47 @@ def calculate_queue_positions(
         # Lock the queued rows and read them once. Without the lock, two concurrent
         # recalculations can each renumber from a snapshot that is missing the other's changes
         # and end up assigning duplicate queue positions.
-        queuedtasks = list(Task.queued().select_for_update().order_by("user_id", "timestamp", "id"))
+        #
+        # The lock is on the primary key only, in the order of the ids. Task.delete() locks the
+        # row first, and its DELETE then changes the entry of the row in each index. A locking
+        # read through Task.queued() takes the locks in the opposite order. It uses
+        # task_queue_idx, and InnoDB locks the entry of each row in that index and then the row.
+        # Such a read and a delete of a queued task can each hold the lock that the other needs.
+        # InnoDB then stops one of them with MySQL error 1213, a deadlock.
+        #
+        # The read of the ids thus has no lock, and it uses task_queue_idx. Each lock statement
+        # locks one batch of the ids; see QUEUE_LOCK_BATCH_SIZE. It selects whole rows, so the
+        # database reads the primary key. A statement that selects only the id can read a
+        # secondary index, because each entry of such an index contains the id.
+        #
+        # A submission can commit between the read of the ids and the lock. The loop reads the
+        # ids again after the lock and locks the new rows that have a higher id than each row
+        # before them. The order of the locks thus stays the order of the ids. The loop stops
+        # when a read finds no such row. That last read also gives the tasks that are queued now:
+        # a task can finish or go before its lock, and Task.queued() then does not return it.
+        #
+        # Two submissions can commit in the opposite order of their ids. A new row can thus have
+        # a lower id than a locked row. A lock on it is out of order, and two passes can then
+        # deadlock. Such a task is not in this pass. Its submission requests a recalculation, and
+        # it has a provisional position until then.
+        locked: dict[int, Task] = {}
+        # the ids that a lock statement asked for: a row that went before its lock is not in `locked`
+        requestedids: set[int] = set()
+        while True:
+            queuedids = set(Task.queued().values_list("id", flat=True))
+            highestid = max(requestedids, default=0)
+            newids = sorted(taskid for taskid in queuedids - requestedids if taskid > highestid)
+            if not newids:
+                break
+            requestedids.update(newids)
+            for batch in itertools.batched(newids, QUEUE_LOCK_BATCH_SIZE, strict=False):
+                for task in Task.objects.select_for_update().filter(id__in=batch).order_by("id"):
+                    locked[task.id] = task
+
+        queuedtasks = sorted(
+            (task for taskid, task in locked.items() if taskid in queuedids),
+            key=operator.attrgetter("user_id", "timestamp", "id"),
+        )
 
         # (member of the group or not, key, submission time, id) for each task that waits
         keys: list[tuple[int, float, dt.datetime, int]] = []

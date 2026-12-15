@@ -31,9 +31,11 @@ if not SECRET_KEY:
 TEST_USERS = [int(x) for x in os.environ.get("ATLASSERVER_TEST_USERS", "").split(",") if x]
 
 # How many reverse proxies in front of this server append to X-Forwarded-For. Zero ignores the
-# header, which is right for the current deployment: nothing sets it, so any value is whatever the
-# client chose to claim. Set it only for a proxy that overwrites the header, and count the hops
-# exactly -- one too far left reads the attacker's value again. Validated rather than passed to
+# header, which is right with no proxy: any value is then whatever the client chose to claim. The
+# production server has one proxy, the Apache of the host, which forwards to port 8086 with
+# ProxyPass and appends the header, so its .env sets 1. With 0 there, each request has the
+# address of that proxy. Each budget for one address is then one budget for the whole site.
+# Count the hops exactly -- one too far left reads the attacker's value again. Validated rather than passed to
 # int(), so a typo names the variable instead of failing the whole import with a bare ValueError.
 _proxycount_env = os.environ.get("ATLASSERVER_TRUSTED_PROXY_COUNT", "0").strip() or "0"
 # isdecimal, not isdigit: isdigit also accepts superscripts, and "²" would pass the check and
@@ -46,11 +48,11 @@ TRUSTED_PROXY_COUNT = int(_proxycount_env)
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: don't run with debug turned on in production!
-# macOS means a development machine, but that is not the only kind, and sometimes a Mac needs to
-# simulate production: an explicit ATLASSERVER_DEBUG wins in both directions, and only when it is
-# unset does the platform decide. Without the override, a developer on Linux picks up the
-# production hardening below, where SECURE_SSL_REDIRECT makes runserver answer every request with
-# a 301 to a port serving no TLS.
+# macOS means a development machine. But a development machine can have a different system, and a
+# Mac must sometimes simulate production. Thus an explicit ATLASSERVER_DEBUG has priority in both
+# directions. The platform decides only when ATLASSERVER_DEBUG is not set. Without the override, a
+# developer on Linux gets the production hardening below. There, SECURE_SSL_REDIRECT makes
+# runserver answer each request with a 301 to a port that serves no TLS.
 _debug_env = os.environ.get("ATLASSERVER_DEBUG", "").strip().lower()
 if _debug_env and _debug_env not in {"1", "true", "yes", "0", "false", "no"}:
     # fail loudly rather than guess: a value like "on" silently selecting production mode would
@@ -98,7 +100,6 @@ SITE_NOTICE = " ".join(os.environ.get("ATLASSERVER_SITE_NOTICE", "").split())
 ADMINS = [
     ("Luke Shingles", "luke.shingles@gmail.com"),
 ]  # send server error notifications to this person
-MANAGERS = ADMINS
 
 
 INSTALLED_APPS = [
@@ -116,9 +117,9 @@ INSTALLED_APPS = [
     "geoip2",
 ]
 
-# django.middleware.common.BrokenLinkEmailsMiddleware is deliberately absent: its "Broken link on"
-# reports are dominated by links to results that the retention sweep has since deleted, and by bots
-# probing for URLs this site never had. Note that it mails MANAGERS from the middleware itself
+# django.middleware.common.BrokenLinkEmailsMiddleware is deliberately absent: most of its "Broken
+# link on" reports are for links to results that the retention sweep has since deleted, or for bots
+# that probe for URLs this site never had. Note that it mails MANAGERS from the middleware itself
 # rather than through LOGGING below, so leaving it installed and filtering the log is not an option.
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
@@ -310,13 +311,9 @@ USE_X_FORWARDED_HOST = False
 USE_X_FORWARDED_PORT = False
 
 if not DEBUG:
-    # httpconf.txt sets this header unconditionally (so a client cannot spoof it). The previous
-    # value keyed off SERVER_SOFTWARE, which Apache always populates with its own banner, so
-    # request.scheme was a constant that depended on the ServerTokens setting rather than on the
-    # protocol the request actually arrived over.
+    # httpconf.txt sets this header on each request, so a client cannot spoof it
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
-if not DEBUG:
     # the four warnings `manage.py check --deploy` raised, guarded because development runs over
     # plain http and would never send secure-only cookies. SECURE_SSL_REDIRECT never fires today
     # (httpconf.txt always sets X-Forwarded-Proto) and is a backstop for a deployment that stops.
@@ -362,15 +359,14 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "atlasserver.forcephot.pagination.TaskPagination",
     "PAGE_SIZE": 6,
     "DEFAULT_THROTTLE_CLASSES": [
-        # 'rest_framework.throttling.ScopedRateThrottle',
         "atlasserver.forcephot.throttles.ForcedPhotRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
         "forcephottasks": "60/min",
         # Reads. Deliberately loose: the queue page polls the task list every 6 seconds, so a user
         # with several tabs open is legitimately in the tens per minute, and this only has to stop
-        # someone hammering it. Applied to GET/HEAD/OPTIONS, which used to bypass the throttle
-        # entirely -- see forcephot.throttles.
+        # a client that sends requests with no pause. The throttle applies this rate to GET, HEAD
+        # and OPTIONS; see forcephot.throttles.
         "forcephotread": "600/min",
         # Credential checks. The endpoint hands back a token that does not expire, so this bounds
         # password guessing; a legitimate client asks for a token once and then reuses it.
@@ -469,7 +465,8 @@ LOGGING = {
         "mail_admins": {
             "level": "ERROR",
             "filters": ["require_debug_false"],
-            "class": "atlasserver.forcephot.misc.AdminEmailHandlerNo404",
+            # Django logs a 404 at WARNING, so this handler at ERROR sends no mail for one
+            "class": "django.utils.log.AdminEmailHandler",
             "include_html": True,
         },
         "file": {
@@ -500,6 +497,16 @@ LOGGING = {
         # the test outbox and real inboxes alike.
         "django.security.DisallowedHost": {
             "handlers": cast("list[str]", []),
+            "propagate": False,
+        },
+        # Each SuspiciousOperation that Django answers with a 400 logs an ERROR here, for example
+        # a query string with more than DATA_UPLOAD_MAX_NUMBER_FIELDS fields. An anonymous client
+        # can send such a request in a loop. Through the "django" logger, each one sends a mail to
+        # ADMINS with the mail account of the site, which the verification and the result mails
+        # also use. This entry keeps the records in the file and sends no mail.
+        "django.security": {
+            "handlers": ["console", "file"],
+            "level": "INFO",
             "propagate": False,
         },
         "django.server": {

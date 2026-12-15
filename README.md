@@ -29,7 +29,7 @@ Then download the geoip database files with your MaxMind API key (stored in .env
 ./deploy/update_geoipdatabase.sh
 ```
 
-A MySQL or MariaDB server and tmux are required. These can be installed with homebrew on macOS:
+A MariaDB server and tmux are required. The production server and the tests in CI use MariaDB 10.11. You can install MariaDB and tmux with homebrew on macOS:
 ```sh
 brew install mariadb tmux
 ```
@@ -45,7 +45,7 @@ atlaswebserver start
 atlastaskrunner start
 ```
 
-For atlastaskrunner to process tasks, there must be an SSH host alias named 'atlas' that points to atlas-base-sc01.ifa.hawaii.edu with your username. The server-side scripts must also be installed in your sc01 home folder. The script `upload_scripts_to_atlas.sh` copies them with rsync. Run it from its directory, because it uses relative paths. Run it again after each change to a server-side script:
+For atlastaskrunner to process tasks, there must be an SSH host alias named 'atlas' that points to atlas-base-sc01.ifa.hawaii.edu with your username. The server-side scripts must also be installed in your sc01 home folder. The script `upload_scripts_to_atlas.sh` copies them with rsync. Run it from its directory. The script uses relative paths. Run it again after each change to a server-side script:
 ```sh
 cd atlasserver/taskrunner && ./upload_scripts_to_atlas.sh
 ```
@@ -54,21 +54,36 @@ The task runner gives its own multiplexing options to each `ssh` and `rsync` com
 needs no `ControlMaster`, `ControlPath`, or `ControlPersist` option. The sshd of sc01 permits a
 limited number of sessions for one connection. Thus each group of 8 slots uses a different
 connection, and the task runner keeps the sockets in `~/.ssh/atlasserver/`. The constant
-`SSH_SLOTS_PER_CONNECTION` in `atlasserver/taskrunner/main.py` sets the size of a group. This
+`SSH_SLOTS_PER_CONNECTION` in `atlasserver/taskrunner/main.py` sets the size of a group.
+
+Each group also has a second connection (for example `atlas-0-stop`) for the commands that stop a
+remote command. sshd keeps the session of a remote command until the command ends, also after the
+task runner stopped. Thus a full connection of the tasks does not stop the stop commands.
+
+The task runner opens no other connection to sc01. When sshd refuses a session on a shared
+connection, the command fails, and the task gets a new attempt. A slot whose two connections are
+not open starts no command, and the slot then waits 30 seconds. Without this rule, each refused
+command connected again, and sc01 then reset all new connections, also `ssh atlas`. This
 command shows if the connection of the first group is open:
 ```sh
 ssh -O check -S ~/.ssh/atlasserver/atlas-0 atlas
 ```
 
-The `python3` command of the account on sc01 runs these scripts. For the production account, this
-is Python 3.8.5. This command shows the version:
+The task runner starts each script on sc01 with `uv run --script`. Each script gives its Python
+version and its packages in an inline metadata block (PEP 723), and uv reads this block. Thus the
+account on sc01 needs uv on the `PATH` of a non-interactive ssh session. The production account is
+`yoda`, and this command shows the version of uv and the Python versions that uv has:
 ```sh
-ssh atlas python3 --version
+ssh atlas 'uv --version; uv python list --only-installed'
 ```
-The scripts must use only the features of Python 3.8. The other code of atlasserver needs Python
-3.13 or later, and it does not have this limit. A script that fails on sc01 writes no result file,
-and the task runner then starts the task again without a limit. The slot logs in
+The `python3` command of sc01 is too old for the scripts. The `env` command of sc01 has no `-S`
+option, so the shebang line of a script cannot start uv there. On the first run of a script, uv
+gets its packages from PyPI and keeps them in its cache. A script that fails on sc01 writes no
+result file, and the task runner then starts the task again without a limit. The slot logs in
 `atlasserver/taskrunner/logs/` show the error from sc01 in the lines with `atlas STDERR:`.
+
+Install the new scripts on sc01 when you deploy a task runner that starts them in a new way. An
+old task runner cannot start a new script. A new task runner starts an old script with no packages.
 
 The task runner executes 24 tasks at one time (`NUMSLOTS` in `atlasserver/taskrunner/status.py`).
 When the tasks of other users wait, the tasks of one user use a maximum of 8 of these slots
@@ -80,8 +95,8 @@ does. The constants are in `atlasserver/forcephot/queue.py`, and the docstring o
 `calculate_queue_positions` in that file gives the rule for the order. In short:
 
 - The usage of a user is the run time of the attempts of that user. The task runner writes it to
-  the table `UsageDay` at the end of each attempt: a finish, an attempt that failed, and a task
-  that its user cancelled while it ran.
+  the table `UsageDay` at the end of each attempt. An attempt ends with a finish, with a failure,
+  or when its user cancels the task while it runs.
 - Older run time counts less. The run time of 7 days ago counts half (`USAGE_HALF_LIFE_DAYS`), and
   the maintenance deletes the records after 35 days (`USAGE_RETENTION_DAYS`).
 - A free slot goes to the next task of the user with the least usage. Users with equal usage take
@@ -108,11 +123,17 @@ those attempts when it starts, and their tasks start again with no wait. For a t
 finished, the record has the run time to the last write of the status file, which is a maximum of
 15 seconds before the stop.
 
+A slot that gets a stop signal, or whose task runner stopped, first stops the remote command of
+its task on sc01. The kill of the local `ssh` alone does not stop that command, because the
+session has no tty. When a user deletes a running task, its slot stops in a maximum of 15
+seconds, and it also stops the remote command and deletes the remote files of the task.
+
 To stop the use of the server by an account, clear the "Active" box of the account in the admin
 site. The account and its finished tasks stay in the database. The tasks of an inactive account
 lose their queue positions in a maximum of 30 seconds, and a task with no position cannot start.
-The hourly maintenance of the task runner then deletes the unfinished tasks of the account. A
-task of the account that is in a slot keeps the slot until the end of its attempt.
+The hourly maintenance of the task runner then deletes the unfinished tasks of the account. This
+can occur up to one hour after the change. A task of the account that is in a slot stops in a
+maximum of 15 seconds after this deletion, as a task that its user deletes.
 
 The list of users in the admin site (`/admin/auth/user/`) has two columns for the usage. "Run
 time (7 days)" is the run time with no decay, and a click on its header sorts the list. "Usage in
@@ -137,15 +158,15 @@ The `migrate` command makes the group. To add or remove a member, open the group
 (`/admin/auth/group/`). Then change the field "Members". The field has a search by username, name
 and email address. Only an administrator who can change groups and users can do this.
 
-To add many users at one time, open the list of users (`/admin/auth/user/`) and select the users.
-Then select the action "Add the selected users to the group", select the group in the field
-"Group:", and run the action. An administrator who can change users can do this.
+To add many users at one time, open the list of users (`/admin/auth/user/`). Select the users.
+Then select the action "Add the selected users to the group". Select the group in the field
+"Group:". Then run the action. An administrator who can change users can do this.
 
 A change has an effect on the queue in a maximum of 30 seconds, and a restart of the task runner is
 not necessary.
 
-To update the code to the latest commit on the main branch, pull from the GitHub remote, apply any
-database changes, and then restart the two processes.
+To update the code to the latest commit on the main branch, pull from the GitHub remote. Then
+apply the database changes. Then restart the two processes.
 ```sh
 git pull
 ./manage.py migrate
@@ -153,19 +174,19 @@ atlaswebserver restart
 atlastaskrunner restart
 ```
 
-`migrate` is not optional: a pulled commit may change a model, and until its migration is applied
-every query against that table fails with an "Unknown column" error. It is safe to run when there
+Always run `migrate`. A pulled commit can change a model. Until `migrate` applies its migration,
+each query on that table fails with an "Unknown column" error. It is safe to run when there
 is nothing to do.
 
 Do not run `makemigrations` on the server. Migrations are committed to this repository, so the
-files that arrive with `git pull` are the ones to apply. Generating them on the server instead
-would produce files that differ from the ones under review, and — because a field rename is only
-detected by an interactive prompt that a non-interactive run answers "no" — a renamed field would
-be dropped and recreated empty rather than renamed.
+files that arrive with `git pull` are the ones to apply. On the server, `makemigrations` makes
+files that are different from the reviewed files. Also, only an interactive prompt finds the
+rename of a field, and a non-interactive run answers "no" to that prompt. The migration then
+deletes the field and makes a new empty field, and does not rename the field.
 
 ### Changing a model
 
-Generate the migration on your own machine and commit it alongside the model change:
+Generate the migration on your own machine:
 ```sh
 ./manage.py makemigrations
 ```

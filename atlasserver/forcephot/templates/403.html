@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 
 {# Both Django's permission_denied handler and DRF's TemplateHTMLRenderer look for 403.html. #}
-{# Without it, a browser refused an action (e.g. deleting a task belonging to someone else) was #}
-{# answered by DRF's last-resort Template('403 Forbidden') — a bare line of text with no #}
-{# navigation and no way back to the queue. #}
+{# Without it, DRF's last-resort Template('403 Forbidden') answers when the server refuses an #}
+{# action of a browser (e.g. deleting a task belonging to someone else). That answer is a bare #}
+{# line of text with no navigation and no way back to the queue. #}
 
 {% block title %}Not allowed – ATLAS Forced Photometry{% endblock %}
 

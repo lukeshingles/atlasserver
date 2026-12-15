@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import statistics
+import time
 import typing as t
 import uuid
 from collections import defaultdict
@@ -25,6 +26,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth import login
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.hashers import check_password
 from django.contrib.auth.views import PasswordResetView
 from django.contrib.gis.geoip2 import GeoIP2
 from django.contrib.gis.geoip2 import GeoIP2Exception
@@ -32,9 +34,11 @@ from django.core.cache import caches
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError
+from django.db import OperationalError
 from django.db import transaction
 from django.db.models import Count
 from django.db.models import Max
+from django.db.models import Subquery
 from django.db.models import Sum
 from django.db.models.functions import Trunc
 from django.http import FileResponse
@@ -49,6 +53,7 @@ from django.utils.cache import get_conditional_response
 from django.views.decorators.cache import cache_control
 from django.views.decorators.cache import cache_page
 from django.views.decorators.cache import never_cache
+from django.views.decorators.debug import sensitive_post_parameters
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import extend_schema
 from drf_spectacular.utils import OpenApiParameter
@@ -64,10 +69,8 @@ from rest_framework import viewsets
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.authtoken.models import Token
 from rest_framework.renderers import JSONRenderer
-from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.reverse import reverse
-from rest_framework.serializers import BaseSerializer
 from rest_framework.utils.urls import replace_query_param
 from rest_framework.views import APIView
 
@@ -76,11 +79,12 @@ from atlasserver.forcephot.forms import email_is_taken
 from atlasserver.forcephot.forms import EmailChangeForm
 from atlasserver.forcephot.forms import RegistrationForm
 from atlasserver.forcephot.forms import ResendVerificationForm
+from atlasserver.forcephot.forms import unverified_accounts_at
 from atlasserver.forcephot.locks import try_lock
 from atlasserver.forcephot.misc import country_code_to_name
 from atlasserver.forcephot.misc import country_region_to_name
-from atlasserver.forcephot.misc import datetime_to_mjd
 from atlasserver.forcephot.misc import make_pdf_plot
+from atlasserver.forcephot.misc import pdfplot_failed_cachekey
 from atlasserver.forcephot.misc import resultplotdatajs_cachekey
 from atlasserver.forcephot.misc import splitradeclist
 from atlasserver.forcephot.models import PendingEmailVerification
@@ -97,7 +101,12 @@ from atlasserver.forcephot.queue import user_usage_seconds
 from atlasserver.forcephot.queue import utcnow
 from atlasserver.forcephot.serializers import ForcePhotTaskSerializer
 from atlasserver.forcephot.serializers import stack_requests_allowed
+from atlasserver.forcephot.throttles import ACCOUNT_GUESS_LIMIT_MESSAGE
+from atlasserver.forcephot.throttles import account_password_failures_exceeded
+from atlasserver.forcephot.throttles import client_key
 from atlasserver.forcephot.throttles import count_in_window
+from atlasserver.forcephot.throttles import LOGIN_FAILURE_WINDOW_SECONDS
+from atlasserver.forcephot.throttles import note_account_password_failure
 from atlasserver.forcephot.throttles import take_send_permit
 from atlasserver.forcephot.verification import load_email_change_token
 from atlasserver.forcephot.verification import send_email_change_confirmation
@@ -111,14 +120,30 @@ from atlasserver.forcephot.webhooks import callback_urls_validated_once
 # multiprocessing into every web worker, permanently, to read two constants
 from atlasserver.taskrunner import status as runnerstatus
 
+if t.TYPE_CHECKING:
+    from rest_framework.request import Request
+    from rest_framework.serializers import BaseSerializer
+
 MAX_USER_IMGZIP_TASKS = 5
 MAX_USER_TASKS = 500
 
 # Shortest gap between two verification emails to the same address, see resend_verification.
 RESEND_VERIFICATION_INTERVAL_SECONDS: t.Final = 60
 
+# Requests to resend a verification email allowed from one client address per window. Each request
+# can write one entry for its address to the throttle cache. Thus the limit also bounds the entries
+# that one client can write. See resend_verification.
+RESEND_VERIFICATION_WINDOW_SECONDS: t.Final = 600
+RESEND_VERIFICATION_WINDOW_LIMIT: t.Final = 5
+
 # The same, for the address-change confirmations one account can ask for. See change_email.
 EMAIL_CHANGE_INTERVAL_SECONDS: t.Final = 60
+
+# Submissions of the address change form allowed from one account per window, valid or not. The
+# answer "an account with that address exists" comes only from a form that is not valid, so the
+# send interval above does not meter it. See change_email.
+EMAIL_CHANGE_ATTEMPT_WINDOW_SECONDS: t.Final = 600
+EMAIL_CHANGE_ATTEMPT_LIMIT: t.Final = 10
 
 # None of the limiters below is a mutual exclusion. The production cache is file-based, where
 # add() is has_key() followed by set() and a read-modify-write is not atomic either, so two
@@ -149,7 +174,27 @@ PASSWORD_RESET_INTERVAL_SECONDS: t.Final = 60
 # Named slots, each one lock (see forcephot.locks), rather than a counter.
 PDF_PLOT_RENDER_SLOTS: t.Final = 2
 
+# How long a render that made no PDF stops a new render of the same task. The view needs no
+# credentials, so without this time each request for such a task starts a new render. Limited and
+# not permanent, so that a change to plot_atlas_fp gets a new render in a maximum of one day.
+PDF_PLOT_FAILURE_SECONDS: t.Final = 60 * 60 * 24
+
+# How long a render whose child process died stops a new render of the same task. The cause is
+# usually not the data file, for example a lack of memory or a full disk. Thus the time is short.
+PDF_PLOT_DIED_SECONDS: t.Final = 60 * 5
+
 logger = logging.getLogger(__name__)
+
+# MySQL error 1213: InnoDB rolls the transaction back to break a deadlock. MySQL tells the client
+# to start the transaction again.
+MYSQL_DEADLOCK_ERRNO: t.Final = 1213
+# the number of attempts of a task delete when InnoDB breaks a deadlock
+DELETE_ATTEMPTS: t.Final = 3
+
+
+def is_mysql_deadlock(ex: OperationalError) -> bool:
+    """Return True if the error is the rollback of a transaction that InnoDB chose to break a deadlock."""
+    return bool(ex.args) and ex.args[0] == MYSQL_DEADLOCK_ERRNO
 
 
 def entity_tag(*parts: object) -> str:
@@ -207,11 +252,11 @@ def origin_only_referrer(view):
 def path_only(view):
     """Redirect a request that carries a query string to the bare path, before the page cache.
 
-    For the chart endpoints, which read no parameter and cost a table scan and a bokeh figure to
-    build. cache_page keys its entries on the full URL, query string included, so every distinct
-    query string was a cache miss and a full rebuild, and a loop of them could occupy every worker
-    and cull the cache directory. The redirect costs nothing, and the bare path is what the stats
-    page requests.
+    For the stats endpoints: the two charts and the two fragments of the stats page. They read no
+    parameter, and each costs large queries to build. cache_page keys its entries on the full URL,
+    query string included. Without this redirect, each distinct query string is a cache miss and a
+    full rebuild, and a loop of them can occupy each worker and cull the cache directory. The
+    redirect costs nothing, and the bare path is what the stats page requests.
     """
 
     @functools.wraps(view)
@@ -248,13 +293,19 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
     # none of the other timestamps, and the count covers deletions, which move no timestamp at all.
     # calculate_queue_positions() writes task_modified_datetime explicitly for the same reason: it
     # renumbers with a queryset .update(), which does not trigger auto_now.
-    usertasks = Task.objects.filter(user_id=user_id).aggregate(
+    aggregates = (
         Count("id"),
         Max("timestamp"),
         Max("starttimestamp"),
         Max("finishtimestamp"),
         Max("task_modified_datetime"),
     )
+    usertasks = Task.objects.filter(user_id=user_id).aggregate(*aggregates)
+    # A staff user can request the images of a task of this user. The image request belongs to the
+    # staff user, and the row of its parent on this user's pages shows it. A second aggregate, and
+    # not an OR in the first one: an OR across the join to the parent can stop MariaDB from using
+    # an index, and each poll then reads the whole table.
+    childtasks = Task.objects.filter(parent_task__user_id=user_id).exclude(user_id=user_id).aggregate(*aggregates)
 
     return entity_tag(
         request.accepted_renderer.format,
@@ -266,16 +317,17 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
         usertasks["starttimestamp__max"],
         usertasks["finishtimestamp__max"],
         usertasks["task_modified_datetime__max"],
+        *childtasks.values(),
         # the queue position rendered for a task is relative to the front of the global queue.
         # The caller has made the offset already, for the serializer, and passes it here.
         min_queuepos_relative,
     )
 
 
-# the URLs the queue page polls (api_url_base and friends) are built inside tasklist-react.html
-# from {% url %} and the request, not passed in as view context: every action of the viewset can
-# render that template (a plain browser-form POST receives it via the 201 response), and an action
-# that forgot to supply them produced a page that polled fetch('') against itself
+# tasklist-react.html builds the URLs that the queue page polls (api_url_base and friends) from
+# {% url %} and the request. The view context does not supply them. Every action of the viewset can
+# render that template: a plain browser-form POST receives it in the 201 response. An action that
+# did not supply the URLs gave a page that polled fetch('') against itself.
 
 
 def cached_by_file_stat[T](cache: dict[Path, tuple[float, int, T]], path: Path, build: Callable[[Path], T]) -> T:
@@ -355,7 +407,7 @@ def client_location_fields(request) -> dict[str, str | None]:
         # or most IPv6). Routine, and silent for that reason: logging it would put a line in the
         # log for a share of perfectly ordinary submissions and bury the failures below in them
         return fields
-    except (GeoIP2Exception, GeoIP2Error, InvalidDatabaseError, OSError):
+    except GeoIP2Exception, GeoIP2Error, InvalidDatabaseError, OSError:
         # the database is missing, unreadable or corrupt (OSError covers the stat in geoip_reader,
         # which is where a deleted file surfaces). Unlike the case above this is a real fault, so
         # it is reported at error level, where the "atlasserver" logger writes it to the log file.
@@ -440,7 +492,11 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         if not request.user.is_authenticated or self.request.user.pk is None:
             raise PermissionDenied
 
-        usertaskcount = Task.live().filter(starttimestamp__isnull=True, user_id=self.request.user.pk).count()
+        # Each unfinished task of the user, and not only the tasks that did not start: a task in a
+        # slot and a task that waits for a new attempt both have a start time. During an outage of
+        # the remote host each attempt fails quickly, and a count of the tasks with no start then
+        # falls to near zero, so the limit stops nothing.
+        usertaskcount = Task.queued().filter(user_id=self.request.user.pk).count()
 
         # Each callback URL is resolved once for the whole submission: splitradeclist validates
         # every row, and the serializer validates the list again. See webhooks._validated_urls.
@@ -459,23 +515,26 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
                 newtaskcount = 1
                 serializer = self.get_serializer(data=request.data)
 
-            if usertaskcount + newtaskcount > MAX_USER_TASKS:
-                msg = (
-                    f"ERROR: You have too many queued tasks ({usertaskcount} queued"
-                    f" + {newtaskcount} requested > {MAX_USER_TASKS})."
-                )
-                raise serializers.ValidationError({"non_field_errors": msg})
+            self.check_task_limit(usertaskcount, newtaskcount)
             serializer.is_valid(raise_exception=True)
 
-        self.perform_create(serializer, usertaskcount=usertaskcount)
+        self.perform_create(serializer, newtaskcount=newtaskcount)
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
-    @override
-    def perform_create(self, serializer: BaseSerializer[Task], usertaskcount: int) -> None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
-        """Create new task(s). create() passes the count of queued tasks it has made for its limit."""
-        usertaskcount_before = usertaskcount
+    @staticmethod
+    def check_task_limit(usertaskcount: int, newtaskcount: int) -> None:
+        """Refuse a submission that takes the unfinished tasks of the user past MAX_USER_TASKS."""
+        if usertaskcount + newtaskcount > MAX_USER_TASKS:
+            msg = (
+                f"ERROR: You have too many unfinished tasks ({usertaskcount} unfinished"
+                f" + {newtaskcount} requested > {MAX_USER_TASKS})."
+            )
+            raise serializers.ValidationError({"non_field_errors": msg})
 
+    @override
+    def perform_create(self, serializer: BaseSerializer[Task], newtaskcount: int) -> None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+        """Create new task(s). create() passes the number of tasks in the submission."""
         extra_fields: dict[str, Any] = {
             "user": self.request.user,
             "timestamp": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat(),
@@ -484,10 +543,22 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         extra_fields.update(client_location_fields(self.request))
         extra_fields["from_api"] = request_is_from_api(self.request)
 
+        # create() refuses a request with no account before it calls this method
+        userpk = self.request.user.pk
+        if userpk is None:
+            raise PermissionDenied
+
         # One transaction for the inserts and the positions. Each insert is otherwise committed on
         # its own with queuepos_relative NULL, and a reader between the two writes gets a task
         # that has no place in the queue; see next_queuepos_relative().
         with transaction.atomic():
+            # The count of create() has no lock, and parallel submissions of one user each pass
+            # it. The lock on the user row puts these submissions in a sequence, and each one
+            # counts again before its insert.
+            get_user_model().objects.select_for_update().filter(pk=userpk).first()
+            usertaskcount = Task.queued().filter(user_id=userpk).count()
+            self.check_task_limit(usertaskcount, newtaskcount)
+
             serializer.save(**extra_fields)
 
             # take the ids from the saved objects rather than serializer.data: accessing .data here
@@ -498,7 +569,7 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
             newtasks: list[Task] = list(created) if isinstance(created, list) else ([created] if created else [])
 
             # Provisional positions at the back of the queue. The real ordering is a fair share
-            # between the users and is assigned by the task runner; this only stops a task submitted
+            # between the users, and the task runner assigns it; this only stops a task submitted
             # between two renumberings from showing no position at all, and costs one aggregate
             # for the whole batch.
             nextqueuepos = next_queuepos_relative()
@@ -506,7 +577,7 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
             # set on the instances as well as written, so that the response serialises the values
             # without a reload per task: a radeclist can hold 100 targets
             for i, task in enumerate(newtasks):
-                task.userqueuedtasks_on_submit = usertaskcount_before + i
+                task.userqueuedtasks_on_submit = usertaskcount + i
                 task.queuepos_relative = nextqueuepos + i
                 # a row inserted a moment ago has no image requests, so the response need not ask
                 task.prefetched_imagerequests = []
@@ -517,17 +588,24 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         request_queue_recalc()
 
     @override
-    def perform_update(self, serializer: BaseSerializer[Task]) -> None:
-        """Update a task."""
-        # don't pass user=request.user here: a staff user editing someone else's task would
-        # otherwise take ownership of it
-        serializer.save()
-
-    @override
     def perform_destroy(self, instance: Task) -> None:
         """Delete a task, and if the task is queued (not finished), then update queue positions."""
         update_queue_positions = not instance.finishtimestamp
-        instance.delete()
+        # Task.delete() is one transaction, and InnoDB rolls all of it back for error 1213. No
+        # transaction is open around this call, so a new attempt is safe. The removal of the
+        # files gives the same result on a new attempt: each file is gone already, or the
+        # attempt removes it.
+        for attempt in range(1, DELETE_ATTEMPTS + 1):
+            try:
+                instance.delete()
+                break
+            except OperationalError as ex:
+                if attempt == DELETE_ATTEMPTS or not is_mysql_deadlock(ex):
+                    raise
+                logger.warning(
+                    "Deadlock on the delete of task %s, attempt %d. The server tries again.", instance.pk, attempt
+                )
+                time.sleep(0.1 * attempt)
         if update_queue_positions:
             request_queue_recalc()
 
@@ -538,11 +616,13 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
     # through.
     def list(self, request: Request, *args: t.Any, **kwargs: t.Any):
         """List tasks belonging to the current user."""
-        if request.user.is_authenticated:
-            listqueryset = self.filter_queryset(self.get_queryset().filter(is_archived=False, user=request.user))
-        else:
-            listqueryset = Task.objects.none()
+        # an int after this check, which get_tasklist_etag needs
+        userpk = request.user.pk if request.user.is_authenticated else None
+        if userpk is None:
             raise PermissionDenied
+
+        # get_queryset is Task.live(), so the archived tasks are not in it
+        listqueryset = self.filter_queryset(self.get_queryset().filter(user_id=userpk))
 
         if request.accepted_renderer.format == "html":
             # only what the template reads: it builds its URLs and its user id itself. A COUNT
@@ -554,12 +634,6 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
 
         # answer a conditional request before paginating: an unchanged page then costs one
         # aggregate instead of a count, a page fetch, a prefetch and a full serialisation.
-        # the anonymous case raised PermissionDenied above, so this is set -- stated as a check
-        # rather than a comment, because get_tasklist_etag would otherwise take an Optional
-        userpk = request.user.pk
-        if userpk is None:
-            raise PermissionDenied
-
         # one aggregate for the entity-tag and the serializer both
         queueoffset = Task.min_queuepos_relative()
         etag = get_tasklist_etag(request, userpk, min_queuepos_relative=queueoffset)
@@ -609,6 +683,10 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         if (notmodified := get_conditional_response(request, etag=etag)) is not None:
             return notmodified
 
+        # The row again, after the aggregates of the ETag. A write that commits between the first
+        # read and the ETag is then in the body too. An older body with the newer ETag gets a 304
+        # on each poll until the ETag changes again.
+        instance = self.get_object()
         serializer = self.get_serializer(instance, context=self.serializer_context(queueoffset))
         return Response(serializer.data, headers={"ETag": etag})
 
@@ -642,8 +720,6 @@ class RequestImages(APIView):
         """
         # ForcePhotPermission refuses an anonymous POST before this runs; the object check below
         # applies the ownership rule
-        redirurl = reverse("task-list")
-
         # The parent row is locked for the whole transaction: two overlapping requests cannot both
         # find no live image request, and Task.delete takes the same lock, so a delete of the
         # parent waits for the copy of its data file rather than reclaiming the file under it.
@@ -662,6 +738,10 @@ class RequestImages(APIView):
                     {"non_field_errors": "An image request for this task is already queued."}, status=409
                 )
 
+            # The lock on the parent does not stop parallel requests for different parents. The lock
+            # on the user row puts them in a sequence, and each one counts the requests of the others.
+            # The order of the locks (task row, then user row) is the order of the delete of an account.
+            get_user_model().objects.select_for_update().filter(pk=request.user.pk).first()
             userimziptaskcount = Task.live().filter(user_id=request.user.pk, request_type="IMGZIP").count()
             if userimziptaskcount >= MAX_USER_IMGZIP_TASKS:
                 msg = (
@@ -1005,7 +1085,7 @@ def statsusagechart(request):
         # Through update() rather than as a keyword of vbar() or an assignment on the glyph.
         # bokeh's own signature for vbar() does not name border_radius, and its type stub gives the
         # glyph's border_radius the type of the property that holds it rather than the type of a
-        # value for it, so both spellings are rejected by a type checker.
+        # value for it, so a type checker rejects both spellings.
         cap.glyph.update(border_radius=radius)
 
         # one hover per half, so a day reports the counts of the half the pointer is over. The cap
@@ -1092,6 +1172,7 @@ def statsusagechart(request):
     return JsonResponse({"item": json_item(plot)})
 
 
+@path_only
 @cache_page(60 * 60 * 4, cache="usagestats")
 def statslongterm(request):
     dictparams: dict[str, t.Any] = {}
@@ -1152,6 +1233,7 @@ def percentile(ordered: Sequence[float], fraction: float) -> float | None:
     return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)]
 
 
+@path_only
 @cache_page(60 * 15, cache="usagestats")
 def statsshortterm(request):
     now = utcnow()
@@ -1259,16 +1341,27 @@ class QueuePositions(APIView):
         summary="The queue positions of the caller's unfinished tasks",
     )
     def get(self, request):
-        # One transaction for the two reads. The task runner can renumber the queue between them.
-        # MariaDB reads all the queries of a transaction from one snapshot, and thus the offset
-        # and the positions describe the same queue. The block only reads, and thus it needs no
-        # savepoint in a transaction that is already open.
-        with transaction.atomic(savepoint=False):
-            queueoffset = Task.min_queuepos_relative()
-            # the same set the offset was measured against, so the subtraction below cannot drift
-            owntasks = list(
-                Task.queued().filter(user_id=request.user.pk).values_list("id", "queuepos_relative", "request_type")
-            )
+        # One statement for the offset and the positions. The task runner can renumber the queue
+        # between two statements. Django uses READ COMMITTED on MariaDB, and each statement then
+        # reads from a new snapshot, also inside one transaction. Two statements can thus give a
+        # position before the offset, and the queue page then shows "-1 ahead".
+        # The subquery gives the lowest position of the set that Task.min_queuepos_relative reads.
+        queuefront = (
+            Task.queued()
+            .filter(queuepos_relative__isnull=False)
+            .order_by("queuepos_relative")
+            .values("queuepos_relative")[:1]
+        )
+        rows = list(
+            Task.queued()
+            .filter(user_id=request.user.pk)
+            .annotate(front=Subquery(queuefront))
+            .values_list("id", "queuepos_relative", "request_type", "front")
+        )
+        owntasks = [(taskid, queuepos, requesttype) for taskid, queuepos, requesttype, _ in rows]
+        # With no own task, the answer has no position. A separate read of the offset is then
+        # correct. The front is NULL when no task has a position, and the offset is then 0.
+        queueoffset = (rows[0][3] or 0) if rows else Task.min_queuepos_relative()
 
         # A task that has started has no position while it is in a slot, and while it waits for a
         # new attempt after a failed attempt; see forcephot.queue.calculate_queue_positions. The
@@ -1558,7 +1651,7 @@ class SiteOriginPasswordResetView(PasswordResetView):
 
         Counted before the form is bound, so that a rejected submission spends it too.
         """
-        clientkey = hashlib.sha256(str(client_ip(request)).encode()).hexdigest()
+        clientkey = client_key(request)
         attempts = count_in_window(f"passwordreset-{clientkey}", PASSWORD_RESET_WINDOW_SECONDS)
 
         if attempts > PASSWORD_RESET_WINDOW_LIMIT:
@@ -1595,7 +1688,7 @@ class SiteOriginPasswordResetView(PasswordResetView):
 
 def register(request):
     if request.method == "POST":
-        clientkey = hashlib.sha256(str(client_ip(request)).encode()).hexdigest()
+        clientkey = client_key(request)
 
         # Counted before the form is bound, so that a rejected submission spends it too; see
         # REGISTRATION_ATTEMPT_LIMIT for why the answer to a rejected one has to be metered.
@@ -1651,6 +1744,11 @@ def register(request):
             # (nothing was sent) or recover (password reset skips inactive users).
             try:
                 with transaction.atomic():
+                    # An account that waits for the confirmation of this address gives way to
+                    # this one; see RegistrationForm.clean_email. Its verification link then
+                    # stops working, because the link names an account that does not exist.
+                    delete_unverified_accounts_at(form.cleaned_data["email"])
+
                     user = form.save(commit=False)
                     user.is_active = False
                     user.save()
@@ -1714,16 +1812,33 @@ def awaiting_verification(user) -> bool:
 
 def unverified_account_for(email: str):
     """Return the account awaiting verification at this address, or None."""
-    return (
-        # the queryset spelling of awaiting_verification()
+    return unverified_accounts_at(email).order_by("pk").first()
+
+
+def delete_unverified_accounts_at(email: str) -> None:
+    """Delete the accounts that wait for the confirmation of this address. Call it in a transaction.
+
+    register and confirm_email_change call it before they give the address to an account.
+
+    The function locks the rows of the accounts first, and reads is_active again under the lock.
+    verify_email locks the same row before it activates the account. Without the lock, the delete
+    can read the id of an inactive account, wait for the activation, and then delete an account
+    whose owner verified it. The function locks only the rows of auth_user, in the order that
+    verify_email also uses.
+    """
+    candidates = list(unverified_accounts_at(email).values_list("pk", flat=True))
+    replaced = list(
         get_user_model()
-        .objects.filter(email__iexact=email, is_active=False, pending_verification__isnull=False)
-        .order_by("pk")
-        .first()
+        .objects.select_for_update()
+        .filter(pk__in=candidates, is_active=False)
+        .values_list("pk", flat=True)
     )
+    get_user_model().objects.filter(pk__in=replaced).delete()
 
 
 @origin_only_referrer
+# the activation form posts the password of the account; Django's error reports then hide it
+@sensitive_post_parameters("password")
 def verify_email(request, uidb64: str, token: str):
     """Activate an account from the link in its verification email, once its owner confirms.
 
@@ -1748,11 +1863,39 @@ def verify_email(request, uidb64: str, token: str):
             status=400,
         )
 
+    confirmpage = {"name": "Confirm your email address", "email": user.email}
+
     if request.method != "POST":
+        return render(request, "registration/verify_email_confirm.html", confirmpage)
+
+    # The password that the registrant chose. The link proves that the person has the mailbox, but
+    # it does not prove that the same person made the account: anyone can register with the
+    # address of someone else and choose the password. Without this check, the owner of the
+    # address activates an account whose password a different person knows.
+    #
+    # hashers.check_password and not User.check_password. The method of the model saves a new hash
+    # when the hasher settings changed. The token hashes the password, so that save makes the link
+    # invalid before the locked check below.
+    if account_password_failures_exceeded(user.pk):
+        response = render(
+            request,
+            "registration/verify_email_confirm.html",
+            {**confirmpage, "error": ACCOUNT_GUESS_LIMIT_MESSAGE},
+            status=429,
+        )
+        response["Retry-After"] = str(int(LOGIN_FAILURE_WINDOW_SECONDS))
+        return response
+
+    if not check_password(request.POST.get("password", ""), user.password):
+        note_account_password_failure(user.pk)
         return render(
             request,
             "registration/verify_email_confirm.html",
-            {"name": "Confirm your email address", "email": user.email},
+            {
+                **confirmpage,
+                "error": "The password is not correct. Enter the password that you chose when you registered.",
+            },
+            status=400,
         )
 
     # The checks above are repeated here against a locked row, because on their own they only make
@@ -1802,6 +1945,32 @@ def resend_verification(request):
     password reset either, because PasswordResetForm only considers active users. The address is
     also taken as far as registration is concerned, so the person cannot simply sign up again.
     """
+    if request.method == "POST":
+        # The view counts the request before it reads the address, like the password reset page.
+        # Each posted address writes one entry to the throttle cache. A full cache deletes a third
+        # of all its entries at random, and these include the other limits of the site.
+        attempts = count_in_window(
+            f"resendverification-attempt-{client_key(request)}", RESEND_VERIFICATION_WINDOW_SECONDS
+        )
+
+        if attempts > RESEND_VERIFICATION_WINDOW_LIMIT:
+            # The template shows the errors of the email field and no other message. The form has
+            # no side effect, so the view binds it only to show the message there.
+            blocked = ResendVerificationForm(request.POST)
+            blocked.is_valid()
+            blocked.add_error(
+                "email",
+                "Too many verification requests from this address. Wait 10 minutes, then try again.",
+            )
+            response = render(
+                request,
+                "registration/resend_verification.html",
+                {"form": blocked, "sent": False, "name": "Resend verification email"},
+                status=429,
+            )
+            response["Retry-After"] = str(int(RESEND_VERIFICATION_WINDOW_SECONDS))
+            return response
+
     sent = False
     form = ResendVerificationForm(request.POST or None)
 
@@ -1809,9 +1978,10 @@ def resend_verification(request):
         email = form.cleaned_data["email"]
 
         # One send per address per interval; without it this endpoint floods any inbox with an
-        # unverified account. The address is hashed because cache keys appear in filenames, and the
-        # throttle cache is used because an unauthenticated caller can create one key per address
-        # it posts -- "default" holds the queue signal and PDF locks behind a 300-entry cap.
+        # unverified account. The view hashes the address because cache keys appear in file names.
+        # The key goes to the throttle cache and not to "default", because "default" holds control
+        # state such as the queue-recalc counter. The limit per client address above bounds these
+        # keys.
         emailkey = hashlib.sha256(email.lower().encode()).hexdigest()
         may_send = take_send_permit(f"resendverification-{emailkey}", RESEND_VERIFICATION_INTERVAL_SECONDS)
 
@@ -1844,8 +2014,32 @@ def resend_verification(request):
 
 
 @login_required
+# the form posts the current password; Django's error reports then hide it
+@sensitive_post_parameters("password")
 def change_email(request):
+    status = 200
+
     if request.method == "POST":
+        # Counted before the form is bound, so that a form that is not valid uses the budget too:
+        # the answer "an account with that address exists" comes only from such a form. Keyed on
+        # the account, because the person who asks has a session for it.
+        attempts = count_in_window(f"emailchange-attempt-{request.user.pk}", EMAIL_CHANGE_ATTEMPT_WINDOW_SECONDS)
+
+        if attempts > EMAIL_CHANGE_ATTEMPT_LIMIT:
+            # an unbound form, for the reason that register() gives
+            response = render(
+                request,
+                "registration/email_change_form.html",
+                {
+                    "form": EmailChangeForm(request.user, initial={"new_email": request.POST.get("new_email", "")}),
+                    "name": "Email address change",
+                    "limitmessage": "Too many address changes from this account. Wait 10 minutes, then try again.",
+                },
+                status=429,
+            )
+            response["Retry-After"] = str(int(EMAIL_CHANGE_ATTEMPT_WINDOW_SECONDS))
+            return response
+
         form = EmailChangeForm(request.user, request.POST)
         if form.is_valid():
             # not saved here. The new address has to be confirmed at the new address, or the
@@ -1890,14 +2084,21 @@ def change_email(request):
                     None,
                     "A confirmation email was just sent. Please wait a minute before requesting another.",
                 )
+        elif form.has_error("password", code="throttled"):
+            # 429 like each other limit of the site
+            status = 429
     else:
         form = EmailChangeForm(request.user)
 
-    return render(
+    response = render(
         request,
         "registration/email_change_form.html",
         {"form": form, "name": "Email address change"},
+        status=status,
     )
+    if status == 429:
+        response["Retry-After"] = str(int(LOGIN_FAILURE_WINDOW_SECONDS))
+    return response
 
 
 @origin_only_referrer
@@ -1926,7 +2127,11 @@ def confirm_email_change(request, token: str):
         # The check cannot close the window on its own, though -- two people confirming the same
         # free address at once both pass it, and the loser's save() raises. Catching that turns the
         # race into the same answer the check gives, instead of a 500.
-        if not email_is_taken(new_email, exclude_user=user):
+        #
+        # An account that waits for the confirmation of the address does not count, as in
+        # RegistrationForm.clean_email. The link proves that this user has the mailbox, and the
+        # transaction below deletes such an account.
+        if not email_is_taken(new_email, exclude_user=user, ignore_unverified=True):
             changed = False
             try:
                 with transaction.atomic():
@@ -1946,6 +2151,9 @@ def confirm_email_change(request, token: str):
                         and revalidated[0].pk == locked.pk
                         and revalidated[1] == new_email
                     ):
+                        # before the save, because the unique index of the address refuses a
+                        # second account with it
+                        delete_unverified_accounts_at(new_email)
                         locked.email = new_email
                         locked.save(update_fields=["email"])
                         changed = True
@@ -2101,14 +2309,8 @@ def flux_axis_limits(fluxmin: t.Any, fluxmax: t.Any) -> tuple[t.Any, t.Any]:
 
 
 def resultplotdatajs(request, taskid):
-    if not taskid:
-        return HttpResponseNotFound("Page not found")
-
-    try:
-        task = Task.live().get(id=taskid)
-    except ObjectDoesNotExist:
-        return HttpResponseNotFound("Page not found")
-    if not task.finishtimestamp:
+    task = Task.live().filter(id=taskid, finishtimestamp__isnull=False).first()
+    if task is None:
         return HttpResponseNotFound("Page not found")
 
     # Two things vary in this response and the tag has to cover both: the generated plot data,
@@ -2168,6 +2370,10 @@ def resultplotdatajs(request, taskid):
                 # both ValueError subclasses, and a non-numeric token in a well-formed row (e.g.
                 # a diagnostic line mixed into the output) fails the dtype=float conversion with
                 # a plain ValueError
+                dfforcedphot = None
+            except FileNotFoundError:
+                # A delete of the task can remove the file after the check above. The answer is
+                # then the same as for a file that does not exist: an empty plot.
                 dfforcedphot = None
             else:
                 # A file that is well formed but has no column this view reads is treated the same
@@ -2238,7 +2444,6 @@ def resultplotdatajs(request, taskid):
                         + "]);\n",
                     )
                 )
-            mjd_today = datetime_to_mjd(dt.datetime.now(dt.UTC))
             xmin = dfforcedphot["#MJD"].min()
             xmax = dfforcedphot["#MJD"].max()
             ymin, ymax = flux_axis_limits(dfforcedphot.uJy.min(), dfforcedphot.uJy.max())
@@ -2247,8 +2452,6 @@ def resultplotdatajs(request, taskid):
                 (
                     "var jslclimits = {",
                     f'"xmin": {xmin}, "xmax": {xmax}, "ymin": {ymin}, "ymax": {ymax},',
-                    f'"discoveryDate": {xmin},',
-                    f'"today": {mjd_today},',
                     "};\n",
                     f'jslimitsglobal["#{divid}"] = jslclimits;\n',
                     f'jslcdataglobal["#{divid}"] = jslcdata;\n',
@@ -2329,14 +2532,30 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
             renderpath = pdfpath.with_name(f"{pdfpath.stem}.{os.getpid()}.{uuid.uuid4().hex}.partial{pdfpath.suffix}")
 
             try:
+                # True: the child exited with code 0. False: the time limit killed it. None: it died.
                 completed = make_pdf_plot(taskid=taskid, localresultfile=resultfilepath, outputpath=renderpath)
 
-                if completed and renderpath.is_file():
-                    renderpath.replace(pdfpath)
+                if completed is None:
+                    # A signal or an error ended the child, and the file can be a part of a PDF.
+                    # The cause is usually not the data file, so the record of the failure is short.
+                    logger.warning("PDF plot generation for task %d died before it completed", taskid)
+                    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), True, timeout=PDF_PLOT_DIED_SECONDS)
+                elif completed and renderpath.is_file() and renderpath.stat().st_size > 0:
+                    # The lock on the row orders this rename with Task.delete, remove_old_tasks and
+                    # the delete of an account: each of them locks the row before it removes the
+                    # files. Thus a task that goes during the render gets no PDF after its files went.
+                    with transaction.atomic():
+                        if list(Task.live().select_for_update().filter(id=taskid).values_list("id", flat=True)):
+                            renderpath.replace(pdfpath)
+                elif completed:
+                    # The render ended and made no file, for example because the plotter refused
+                    # each row. The same file gives the same result, so the next request does not
+                    # start a new render; see taskpdfplot.
+                    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), True, timeout=PDF_PLOT_FAILURE_SECONDS)
             finally:
                 renderpath.unlink(missing_ok=True)
 
-            if not completed:
+            if completed is False:
                 logger.warning("PDF plot generation for task %d exceeded its time limit and was killed", taskid)
                 return _pdfplot_unavailable()
 
@@ -2344,12 +2563,8 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
 
 
 def taskpdfplot(request, taskid):
-    if not taskid:
-        return HttpResponseNotFound("Page not found")
-
-    try:
-        item = Task.live().get(id=taskid)
-    except ObjectDoesNotExist:
+    item = Task.live().filter(id=taskid).first()
+    if item is None:
         return HttpResponseNotFound("Page not found")
     # the same rule as the serializer's pdfplot_url: a task that finished with an error has a data
     # file with no points, and a render of it makes no PDF, so nothing is cached and every request
@@ -2361,15 +2576,22 @@ def taskpdfplot(request, taskid):
         # deleting a task's .pdf forces it to be re-rendered on the next request, which is how to
         # refresh plots after a change to plot_atlas_fp. A plot that exists is served whatever the
         # task's error_msg says; only a render is refused for a task that finished with an error.
+        #
+        # Only a forced photometry task has a light curve to render. The data file of a stack
+        # request is the output of the stack script, and the plotter makes no PDF of it.
         if (
             not pdfpath.is_file()
+            and item.request_type == Task.RequestType.FP
             and not item.error_msg
+            and not caches["taskderived"].get(pdfplot_failed_cachekey(taskid))
             and (refusal := _render_pdfplot(taskid, resultfilepath, pdfpath)) is not None
         ):
             return refusal
 
         if pdfpath.is_file():
-            return FileResponse(pdfpath.open("rb"))
+            # a delete of the task can remove the file after the check
+            with contextlib.suppress(FileNotFoundError):
+                return FileResponse(pdfpath.open("rb"))
 
     return HttpResponseNotFound("ERROR: Could not generate PDF plot (perhaps a lack of data points?)")
 
@@ -2389,13 +2611,15 @@ def _taskresultfile_response(
     taskid: int, getfile: Callable[[Task], str | Path | None]
 ) -> FileResponse | HttpResponseNotFound:
     """Serve one of a task's result files, or 404 when the task or the file does not exist."""
-    task = Task.live().filter(id=taskid).first() if taskid else None
+    task = Task.live().filter(id=taskid).first()
     resultfile = getfile(task) if task is not None else None
     if resultfile:
         resultfilepath = Path(settings.STATIC_ROOT, resultfile)
 
         if resultfilepath.is_file():
-            return FileResponse(resultfilepath.open("rb"))
+            # a delete of the task can remove the file after the check
+            with contextlib.suppress(FileNotFoundError):
+                return FileResponse(resultfilepath.open("rb"))
 
     return HttpResponseNotFound("Page not found")
 

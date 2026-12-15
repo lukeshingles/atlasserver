@@ -49,7 +49,7 @@ mkdir -p "${outdir}/vendor"
 # to nothing in a browser. Splitting instead lifts the shared React into a react-shared chunk,
 # which both entries import relatively -- so the browser instantiates it once, and hooks (whose
 # dispatcher is module-level state inside React) work across both. src/vendor.test.js renders a
-# component with a hook against these exact files to keep that honest.
+# component with a hook against these exact files to check that this stays true.
 #
 # [hash] in the chunk name, because the entries import it as a plain relative URL and a relative
 # URL does not inherit the ?ver= query the import map puts on its importer. Under a fixed name, a

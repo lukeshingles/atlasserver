@@ -1,17 +1,21 @@
+import datetime as dt
 import typing as t
-from collections import OrderedDict
 from typing import override
 
 from django.core.exceptions import ValidationError
-from django.db.models import QuerySet
+from django.db.models import Field
+from django.utils import timezone
 from rest_framework.exceptions import NotFound
 from rest_framework.pagination import _reverse_ordering
 from rest_framework.pagination import CursorPagination
-from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.utils.urls import remove_query_param
 
-from atlasserver.forcephot.models import Task
+if t.TYPE_CHECKING:
+    from django.db.models import QuerySet
+    from rest_framework.request import Request
+
+    from atlasserver.forcephot.models import Task
 
 
 class TaskPagination(CursorPagination):
@@ -74,7 +78,6 @@ class TaskPagination(CursorPagination):
             queryset = queryset.order_by(*self.ordering)
 
         self.previous_is_top = False
-        self.pagefirsttaskposition = 0
 
         order = self.ordering[0]
         is_reversed = order.startswith("-")
@@ -175,11 +178,26 @@ class TaskPagination(CursorPagination):
         The position is the client's string. decode_cursor checks the offset and the direction and
         not the position, and an id or timestamp column refuses a value it cannot convert with a
         ValueError or a ValidationError, which answered 500 and mailed the administrators.
+
+        The model field converts the position here, before the filter. filter() is lazy, so a
+        conversion error in the query occurs later, outside this function. An aware datetime goes to
+        the filter in UTC. The query also converts it to UTC, and a date near year 1 or year 9999 can
+        then go outside the range of a datetime with an OverflowError.
         """
+        converted: dict[str, t.Any] = {}
         try:
-            return queryset.filter(**kwargs)
-        except (ValueError, ValidationError) as ex:
+            for lookup, value in kwargs.items():
+                field = queryset.model._meta.get_field(lookup.split("__", 1)[0])  # noqa: SLF001
+                # the ordering fields of the view are columns of the task table, not relations
+                assert isinstance(field, Field)
+                position = field.to_python(value)
+                if isinstance(position, dt.datetime) and timezone.is_aware(position):
+                    position = position.astimezone(dt.UTC)
+                converted[lookup] = position
+        except (ValueError, ValidationError, OverflowError) as ex:
             raise NotFound(self.invalid_cursor_message) from ex
+
+        return queryset.filter(**converted)
 
     @override
     def get_paginated_response_schema(self, schema: dict[str, t.Any]) -> dict[str, t.Any]:
@@ -213,14 +231,12 @@ class TaskPagination(CursorPagination):
     @override
     def get_paginated_response(self, data: t.Any, headers: dict[str, str] | None = None) -> Response:
         return Response(
-            OrderedDict(
-                [
-                    ("next", self.get_next_link()),
-                    ("previous", self.get_previous_link()),
-                    ("pagefirsttaskposition", self.pagefirsttaskposition),
-                    ("taskcount", self.querysetcount),
-                    ("results", data),
-                ]
-            ),
+            {
+                "next": self.get_next_link(),
+                "previous": self.get_previous_link(),
+                "pagefirsttaskposition": self.pagefirsttaskposition,
+                "taskcount": self.querysetcount,
+                "results": data,
+            },
             headers=headers,
         )

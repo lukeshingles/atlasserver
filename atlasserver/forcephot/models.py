@@ -1,14 +1,12 @@
 import datetime as dt
 import shutil
 import typing as t
-from collections.abc import Collection
 from pathlib import Path
 from typing import override
 
 from django.conf import settings
 
 # the project uses the default user model, and django-stubs types against the concrete class
-from django.contrib.auth.models import User
 from django.core.cache import caches
 from django.db import models
 from django.db import transaction
@@ -22,7 +20,13 @@ from django.utils import timezone
 
 from atlasserver.forcephot.misc import country_code_to_name
 from atlasserver.forcephot.misc import datetime_to_mjd
+from atlasserver.forcephot.misc import pdfplot_failed_cachekey
 from atlasserver.forcephot.misc import resultplotdatajs_cachekey
+
+if t.TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from django.contrib.auth.models import User
 
 
 def get_mjd_min_default() -> float:
@@ -165,7 +169,7 @@ class Task(models.Model):
     user_id: int
     parent_task_id: int | None
     # set by prefetch_imagerequests(), or by a caller that knows the answer; see live_imagerequests
-    prefetched_imagerequests: "list[Task]"
+    prefetched_imagerequests: list[Task]
 
     # per-instance memoisation slots, declared as class attributes so that no __init__ override is
     # needed. Model instances do not outlive a request, so a stale entry is not a concern.
@@ -216,12 +220,7 @@ class Task(models.Model):
         user = self.user
         targetstr = " " + self.describe_target()
 
-        if self.finishtimestamp:
-            status = "finished"
-        elif self.starttimestamp:
-            status = "running"
-        else:
-            status = "queued"
+        status = self.status()
 
         strtask = (
             f"Task {self.id:d}: {self.timestamp:%Y-%m-%d %H:%M:%S %Z} {user.username} ({user.email})"
@@ -256,6 +255,21 @@ class Task(models.Model):
             self.mpc_name = self.mpc_name.strip(MPC_NAME_WHITESPACE)
 
         super().save(*args, **kwargs)
+
+    def status(self) -> str:
+        """Return the state of the task in one word: "finished", "running", or "queued".
+
+        The start time does not tell if a task runs. A task keeps the start time of its last
+        attempt while it waits for a new attempt; see taskrunner.main.record_attempt_end.
+
+        The marker attempt_open tells that an attempt has no record of its end. A stop of the
+        task runner leaves the marker on the tasks in its slots. Thus "running" is also the state
+        of such a task until the next task runner makes the record; see
+        taskrunner.main.open_attempts.
+        """
+        if self.finishtimestamp:
+            return "finished"
+        return "running" if self.attempt_open else "queued"
 
     def describe_target(self) -> str:
         """Return the target of this task as one short string, for logs and mail.
@@ -367,7 +381,7 @@ class Task(models.Model):
         imagstackfile = Path(f"{self.localresultfileprefix()}.fits")
         return imagstackfile if Path(settings.STATIC_ROOT, imagstackfile).exists() else None
 
-    def live_imagerequests(self) -> "list[Task]":
+    def live_imagerequests(self) -> list[Task]:
         """Return the image requests of this task that are not archived, oldest first.
 
         Answered from the prefetch when the caller made one (see prefetch_imagerequests), so a page
@@ -386,7 +400,7 @@ class Task(models.Model):
 
         return self._imagerequest_cache
 
-    def _imagerequest_task(self) -> "Task | None":
+    def _imagerequest_task(self) -> Task | None:
         """Return the image request that this task reports, or None if it has none."""
         live = self.live_imagerequests()
 
@@ -409,7 +423,7 @@ class Task(models.Model):
         return bool(imagerequest.finishtimestamp) if imagerequest is not None else None
 
     @staticmethod
-    def live() -> "models.QuerySet[Task]":
+    def live() -> models.QuerySet[Task]:
         """Return the tasks that have not been archived: everything a reader may still be shown.
 
         delete() archives a finished task instead of removing it, so archived means the owner
@@ -418,7 +432,7 @@ class Task(models.Model):
         return Task.objects.filter(is_archived=False)
 
     @staticmethod
-    def queued() -> "models.QuerySet[Task]":
+    def queued() -> models.QuerySet[Task]:
         """Return the tasks that are waiting or running: the unfinished tasks that a reader may be shown.
 
         One definition, because both ends of the range are read together -- Task.queuepos subtracts
@@ -457,7 +471,10 @@ class Task(models.Model):
         if self.finishtimestamp or self.queuepos_relative is None:
             return None
 
-        return self.queuepos_relative - minqueuepos
+        # Not below zero. The caller reads the front and the row in two statements, and each
+        # statement sees the newest commit. A renumbering between them makes the front larger
+        # than the position of this row.
+        return max(0, self.queuepos_relative - minqueuepos)
 
     @property
     def queuepos(self) -> int | None:
@@ -507,7 +524,7 @@ class Task(models.Model):
         return self.user.username
 
     @staticmethod
-    def prefetch_imagerequests() -> "models.Prefetch[str, models.QuerySet[Task, Task]]":
+    def prefetch_imagerequests() -> models.Prefetch[str, models.QuerySet[Task, Task]]:
         """Return the prefetch that lets live_imagerequests() answer without a query per task."""
         return models.Prefetch(
             "imagerequest",
@@ -515,7 +532,7 @@ class Task(models.Model):
             to_attr="prefetched_imagerequests",
         )
 
-    def create_imagerequest(self, user: User, *, from_api: bool, **fields: t.Any) -> "Task | None":
+    def create_imagerequest(self, user: User, *, from_api: bool, **fields: t.Any) -> Task | None:
         """Save an image request for this task, with its own copy of the data file; None without one.
 
         The row is saved before the copy, because the copy is named for its id. A parent with no
@@ -533,7 +550,7 @@ class Task(models.Model):
 
         return child if child.copy_parent_datafile() else None
 
-    def new_imagerequest(self, user: User, *, from_api: bool) -> "Task":
+    def new_imagerequest(self, user: User, *, from_api: bool) -> Task:
         """Return an unsaved IMGZIP task that retrieves the images behind this finished FP task.
 
         Here rather than in the view, so that the decision of which fields a child inherits sits
@@ -625,8 +642,8 @@ class Task(models.Model):
             self._unlink_results([".pdf", ".fits", ".jpg", ".txt", ".zip"])
 
     def forget_derived_cache(self) -> None:
-        """Drop the cached plot data generated from this task's result file."""
-        caches["taskderived"].delete(resultplotdatajs_cachekey(self.id))
+        """Drop the cached plot data generated from this task's result file, and the record of a failed PDF render."""
+        caches["taskderived"].delete_many([resultplotdatajs_cachekey(self.id), pdfplot_failed_cachekey(self.id)])
 
     # returns None rather than Model.delete's (count, per-type counts): a finished task is archived
     # instead of deleted, so there is no honest count to report for that branch
@@ -637,8 +654,17 @@ class Task(models.Model):
             # This row locked first, before any file goes. RequestImages holds the same lock on
             # a parent while it copies the parent's data file for a new image request, so that
             # copy is complete, or not started, by the time the file is reclaimed here.
+            #
+            # The lock also reads the marker of an attempt and its start time. The instance can
+            # be older than the start of the attempt.
+            openattempt: tuple[bool, dt.datetime | None] | None = None
             if self.pk is not None:
-                list(Task.objects.select_for_update().filter(pk=self.pk).values_list("id", flat=True))
+                openattempt = (
+                    Task.objects.select_for_update()
+                    .filter(pk=self.pk)
+                    .values_list("attempt_open", "starttimestamp")
+                    .first()
+                )
 
             # cleanup associated files when removing a task object from the database
             self.delete_result_files()
@@ -651,7 +677,40 @@ class Task(models.Model):
                 self.save(update_fields=["is_archived", "task_modified_datetime"])
                 self.forget_derived_cache()
             else:
+                # The marker of the attempt goes with the row. A task runner that is stopped
+                # cannot record the end of the attempt, and the next task runner finds no
+                # marker. This row keeps the attempt for that task runner.
+                if openattempt is not None and openattempt[0]:
+                    DeletedTaskAttempt.objects.update_or_create(
+                        taskid=self.pk, defaults={"user_id": self.user_id, "started": openattempt[1]}
+                    )
                 super().delete(using=using, keep_parents=keep_parents)
+
+
+class DeletedTaskAttempt(models.Model):
+    """An attempt whose task was deleted before the task runner recorded the end of the attempt.
+
+    The marker Task.attempt_open goes away with the row of the task. While the task runner runs,
+    its main loop records the end of the attempt with no row of the task; see
+    taskrunner.main.record_attempt_end. A task runner that is stopped makes no record. The next
+    task runner reads these rows at its start, and it records the usage of each attempt; see
+    taskrunner.main.open_attempts.
+
+    Task.delete writes the row in the transaction that deletes the task. The record of the end
+    of the attempt deletes the row.
+    """
+
+    # the id that the task had. This is not a foreign key, because the row of the task is gone.
+    taskid = models.BigIntegerField(primary_key=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="deletedtaskattempts")
+    # the start of the attempt, as Task.starttimestamp had it
+    started = models.DateTimeField(null=True)
+
+    user_id: int
+
+    def __str__(self) -> str:
+        """Return a description for the admin and the shell."""
+        return f"task {self.taskid} of user {self.user_id}, started {self.started}"
 
 
 class UsageDay(models.Model):

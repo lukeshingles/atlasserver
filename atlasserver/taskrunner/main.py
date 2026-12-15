@@ -6,23 +6,29 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import math
 import multiprocessing as mp
 import os
 import pwd
+import shutil
+import smtplib
 import stat
 import subprocess
 import time
 import typing as t
+import uuid
 from pathlib import Path
+from signal import SIGHUP
 from signal import SIGINT
 from signal import signal
 from signal import SIGTERM
 
 import django
 from django.conf import settings
-from django.core.exceptions import ObjectDoesNotExist
 from django.core.mail import EmailMessage
 from django.db import close_old_connections
+from django.db import DatabaseError
+from django.db import InterfaceError
 from django.db import models
 from django.db import transaction
 from django.db.models import prefetch_related_objects
@@ -32,6 +38,10 @@ from atlasserver.forcephot.misc import datetime_to_mjd
 from atlasserver.taskrunner import status as runnerstatus
 
 REMOTE_SERVER = "atlas"
+# starts an atlas_*.py script on REMOTE_SERVER. uv reads the Python version and the packages from
+# the inline metadata block of the script. The env on sc01 has no -S option, so the shebang line of
+# the script cannot start uv there.
+REMOTE_SCRIPT_RUNNER: t.Final = "uv run --quiet --script"
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "atlasserver.settings")
 
@@ -42,6 +52,7 @@ import sys
 from django.contrib.auth import get_user_model
 
 from atlasserver.forcephot import queue as taskqueue
+from atlasserver.forcephot.models import DeletedTaskAttempt
 from atlasserver.forcephot.models import jobfilename
 from atlasserver.forcephot.models import PendingEmailVerification
 from atlasserver.forcephot.models import Task
@@ -53,14 +64,42 @@ TASK_MAXTIME_SECONDS: int = 4 * 3600
 # remote command
 SSH_CONNECTION_FAILED: int = 255
 
+# The time that a slot waits after an attempt whose ssh connection failed, before the slot becomes
+# free. Without this wait, the slot takes the next task at once. While sc01 refuses the
+# connections, the slot then fails one task each second.
+SSH_FAILURE_PAUSE_SECONDS: float = 30.0
+
 # The number of slots that use one ssh connection to the remote server. A slot has one session
 # at a time. The sshd of the remote server refuses a session above its MaxSessions limit, which
 # is 10 unless the administrator set a different value. ssh then opens a new connection for
 # that command.
 SSH_SLOTS_PER_CONNECTION: int = 8
 
+# The option that stops a client of a shared connection from a connection of its own. Without it,
+# ssh connects to sc01 again when sshd refuses the session on the shared connection. Many slots do
+# this at the same time, and sc01 then resets all new connections, also an "ssh atlas" of a person.
+# With it, ssh starts this command in place of the connection, and the command fails. ssh then
+# exits with SSH_CONNECTION_FAILED, and the task gets a new attempt.
+SSH_NO_OWN_CONNECTION: t.Final = "-oProxyCommand=false"
+
 # the time that an ssh connection with no session stays open for the next task
 SSH_CONTROL_PERSIST: str = "1h"
+
+# The same time for the stop connection; see ssh_connection_name. Only the stops use it, so it is
+# longer than the longest task. Then a restart finds it open.
+SSH_STOP_CONTROL_PERSIST: str = f"{TASK_MAXTIME_SECONDS // 3600 + 1}h"
+
+# The tries of one copy with rsync when its ssh session fails, and the wait between them. The
+# remote file stays until a copy succeeds, and without a copy the task runs again in full.
+RSYNC_CONNECTION_TRIES: int = 3
+RSYNC_RETRY_WAIT_SECONDS: float = 10.0
+
+# The exit codes of rsync for a failed ssh session: 255 from ssh, and 12 for a closed connection.
+RSYNC_CONNECTION_FAILED_CODES: frozenset[int] = frozenset({12, 255})
+
+# The exit code of rsync for a remote file that is not there, e.g. the image of a task with no
+# observations. The checks of the result after the copies find a missing result file.
+RSYNC_ABSENT_FILE_CODE: int = 23
 
 # the directory of the control sockets, relative to the home directory. ssh fails if the path of
 # a socket is longer than about 100 characters, so the names are short.
@@ -75,6 +114,29 @@ RESULT_REQUIRED_COLUMNS: tuple[str, ...] = ("MJD", "uJy")
 
 # how often a running task asks the database whether it has been cancelled
 CANCEL_CHECK_SECONDS: float = 15.0
+
+# How long the ssh command that stops a remote command can take; see stop_remote_job.
+REMOTE_STOP_TIMEOUT_SECONDS: float = 60.0
+
+# The text that the stop command of stop_remote_job prints when it stops a remote command.
+STOP_MARKER: t.Final = "atlasserver-stopped"
+
+# The directory on sc01 that holds the files of the tasks.
+REMOTE_RESULT_DIR: t.Final = "~/atlasserver/results"
+
+# The age after which the hourly maintenance removes a remote file of the task runner; see
+# remove_old_remote_files. An attempt writes its files for a maximum of TASK_MAXTIME_SECONDS. A
+# task waits a maximum of some minutes for its next attempt, which writes its files again.
+REMOTE_FILE_MAX_AGE_SECONDS: int = 24 * 3600
+
+# The state of a slot process for its stop signals; see request_stop. _stop_requested is True
+# after a stop signal. _defer_stop is True while the slot runs its attempt. A stop signal then
+# waits: the poll loop of runtask stops the remote command, and do_task records a collected result.
+_stop_requested = False
+_defer_stop = False
+
+# True after the ssh connection of the attempt of this slot process failed; see run_slot.
+connection_failed = False
 
 # how long the main loop waits between polls of the queue. The longer interval applies once the
 # queue has been seen to be empty, so that an idle server is not querying twice a second all night.
@@ -95,38 +157,74 @@ def mjdnow() -> float:
     return datetime_to_mjd(dt.datetime.now(dt.UTC))
 
 
-def localresultfileprefix(taskid: int) -> str:
-    """Return the absolute path to the job file (with no extension) for a given task id."""
-    return str(Path(settings.RESULTS_DIR / jobfilename(taskid)))
-
-
-def log_general(msg: str, suffix: str = "", *args, **kwargs) -> None:
+def log_general(msg: str, suffix: str = "") -> None:
     """Log a message to the console and to a log file (with given filename suffix)."""
     dtnow = dt.datetime.now(dt.UTC)
     strtime = dtnow.strftime("%Y-%m-%d %H:%M:%S")
-    line = f"{strtime}  {msg}"
+    # A message can hold the stderr of ssh, which has more than one line. Each line gets the
+    # time, so that a search of the log by time finds each line.
+    line = "\n".join(f"{strtime}  {part}" for part in msg.splitlines() or [""])
     if not suffix:
-        print(line, *args, **kwargs)
+        # `atlastaskrunner stop` closes the terminal of the tmux session, and a write to it then
+        # raises OSError. A slot that stops still records its result, so the file log continues.
+        with contextlib.suppress(OSError):
+            print(line, flush=True)
 
     logfile_latest = Path(runnerstatus.LOG_DIR, f"fprunnerlog_latest{suffix}.txt")
 
     # archive the latest log when its last write was on an earlier UTC day. The check is
     # mtime-based so that the short-lived worker processes also rotate their slot logs
-    openmode = "a"
-    if logfile_latest.exists():
-        lastwrite = dt.datetime.fromtimestamp(logfile_latest.stat().st_mtime, tz=dt.UTC)
-        if lastwrite.date() < dtnow.date():
-            import shutil
+    if log_archive_path(logfile_latest, suffix, dtnow) is None:
+        with logfile_latest.open("a", encoding="utf-8") as flogfile:
+            flogfile.write(line + "\n")
+        return
 
-            logfile_archive = Path(
-                runnerstatus.LOG_DIR,
-                f"fprunnerlog_{lastwrite.year:4d}-{lastwrite.month:02d}-{lastwrite.day:02d}{suffix}.txt",
-            )
+    # The main process and the slot processes write the main log, and each of them can archive
+    # it. The lock lets one process do the copy and the truncation. A process that waited for the
+    # lock reads the time of the last write again, and it finds the first line of the new day.
+    # The copy and the truncation keep the inode, because the `tee -a` of the supervisor keeps it open.
+    with log_rotation_lock(logfile_latest.with_suffix(".lock")):
+        openmode = "a"
+        logfile_archive = log_archive_path(logfile_latest, suffix, dtnow)
+        if logfile_archive is not None:
             shutil.copyfile(logfile_latest, logfile_archive)
             openmode = "w"
 
-    with logfile_latest.open(openmode) as flogfile:
-        flogfile.write(line + "\n")
+        with logfile_latest.open(openmode, encoding="utf-8") as flogfile:
+            flogfile.write(line + "\n")
+
+
+def log_archive_path(logfile_latest: Path, suffix: str, dtnow: dt.datetime) -> Path | None:
+    """Return the archive path of the latest log if its last write was on a UTC day before dtnow, or None."""
+    try:
+        lastwrite = dt.datetime.fromtimestamp(logfile_latest.stat().st_mtime, tz=dt.UTC)
+    except FileNotFoundError:
+        return None
+    if lastwrite.date() >= dtnow.date():
+        return None
+    return Path(
+        runnerstatus.LOG_DIR,
+        f"fprunnerlog_{lastwrite.year:4d}-{lastwrite.month:02d}-{lastwrite.day:02d}{suffix}.txt",
+    )
+
+
+@contextlib.contextmanager
+def log_rotation_lock(lockfile: Path) -> t.Generator[None]:
+    """Hold an exclusive lock on the lock file while the block runs; see log_general.
+
+    If the lock fails, the block runs with no lock. A log call must not stop because of the lock.
+    """
+    try:
+        flock = lockfile.open("a", encoding="utf-8")
+    except OSError:
+        yield
+        return
+
+    # the lock ends when the file closes
+    with flock:
+        with contextlib.suppress(OSError):
+            fcntl.flock(flock, fcntl.LOCK_EX)
+        yield
 
 
 def ssh_control_dir() -> Path:
@@ -138,8 +236,21 @@ def ssh_control_dir() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir, SSH_CONTROL_DIR)
 
 
-def ssh_options(slotid: int | None, logfunc: t.Callable[[t.Any], None] | None = None) -> list[str]:
-    """Return the ssh options that give a slot the connection of its group of slots.
+def ssh_connection_name(slotid: int, *, stop: bool = False) -> str:
+    """Return the name of the control socket of the connection of a group of slots.
+
+    Each group has two connections. The commands of the tasks use the first. The stop commands of
+    stop_remote_job use the second. sshd keeps the session of a remote command until the command
+    ends, also after its client went. Remote commands that a stop did not reach can thus use all
+    the sessions of the first connection. sshd then refuses the next stop on it too.
+    """
+    return f"{REMOTE_SERVER}-{slotid // SSH_SLOTS_PER_CONNECTION}{'-stop' if stop else ''}"
+
+
+def ssh_options(
+    slotid: int | None, logfunc: t.Callable[[t.Any], None] | None = None, *, stop: bool = False
+) -> list[str]:
+    """Return the ssh options that give a slot a connection of its group of slots; see ssh_connection_name.
 
     Each option is one argument with no space, because rsync divides its -e value at the spaces.
     Without a slot there are no options, and ssh uses only the configuration of the account.
@@ -166,32 +277,39 @@ def ssh_options(slotid: int | None, logfunc: t.Callable[[t.Any], None] | None = 
             logfunc(f"ERROR: {controldir} is not a private directory of this account, so ssh uses no shared connection")
         return []
 
-    group = slotid // SSH_SLOTS_PER_CONNECTION
     return [
         "-oControlMaster=auto",
-        f"-oControlPath=~/{SSH_CONTROL_DIR}/{REMOTE_SERVER}-{group}",
+        f"-oControlPath=~/{SSH_CONTROL_DIR}/{ssh_connection_name(slotid, stop=stop)}",
         # ControlPersist puts the master into a background process. The ssh process of a slot is
         # then a client, and the SIGTERM of a cancelled task does not close the sessions of the
         # other slots.
-        f"-oControlPersist={SSH_CONTROL_PERSIST}",
+        f"-oControlPersist={SSH_STOP_CONTROL_PERSIST if stop else SSH_CONTROL_PERSIST}",
         # the master exits when the remote server does not reply. Without these options, each
         # new session waits on a dead connection.
         "-oServerAliveInterval=30",
         "-oServerAliveCountMax=3",
+        SSH_NO_OWN_CONNECTION,
     ]
 
 
-def open_ssh_master(slotid: int, sshoptions: t.Sequence[str], logfunc: t.Callable[[t.Any], None]) -> None:
-    """Open the ssh connection of the group of a slot, if it is not open.
+def open_ssh_master(
+    slotid: int, sshoptions: t.Sequence[str], logfunc: t.Callable[[t.Any], None], *, stop: bool = False
+) -> bool:
+    """Open the ssh connection of the group of a slot, if it is not open. Return whether it is open.
+
+    See ssh_connection_name for the two connections of a group.
 
     ControlMaster=auto does not wait for a master that a different process starts. Each ssh that
     finds no socket opens a connection of its own, and many new connections at the same time make
     the remote server reset some of them. With a lock for each socket, one slot opens the
     connection, and the other slots of the group wait and then find the socket.
 
-    A failure here does not stop the task. The commands of the task then connect without a master.
+    Only this function opens a connection. The other commands of the task are clients of the
+    connection, and they make no connection of their own; see SSH_NO_OWN_CONNECTION. If this
+    function cannot open the connection, the attempt starts no remote command; see runtask.
     """
-    lockfile = ssh_control_dir() / f"{REMOTE_SERVER}-{slotid // SSH_SLOTS_PER_CONNECTION}.lock"
+    masteroptions = [option for option in sshoptions if option != SSH_NO_OWN_CONNECTION]
+    lockfile = ssh_control_dir() / f"{ssh_connection_name(slotid, stop=stop)}.lock"
     try:
         # O_NOFOLLOW gives an error for a link, and the open does not change the content of the
         # file. The lock ends when the file closes, and also when this process ends.
@@ -208,12 +326,12 @@ def open_ssh_master(slotid: int, sshoptions: t.Sequence[str], logfunc: t.Callabl
                 check=False,
             )
             if check.returncode == 0:
-                return
+                return True
 
             # this ssh finds no socket, so it starts the master and then runs the command as a
             # client of that master
             start = subprocess.run(
-                ["ssh", *sshoptions, f"-oConnectTimeout={SSH_MASTER_CONNECT_SECONDS}", REMOTE_SERVER, "true"],
+                ["ssh", *masteroptions, f"-oConnectTimeout={SSH_MASTER_CONNECT_SECONDS}", REMOTE_SERVER, "true"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 encoding="utf-8",
@@ -223,8 +341,10 @@ def open_ssh_master(slotid: int, sshoptions: t.Sequence[str], logfunc: t.Callabl
             )
             if start.returncode != 0:
                 logfunc(f"ERROR: ssh did not open the connection of the slot group: {start.stderr.strip()}")
+            return start.returncode == 0
     except (OSError, subprocess.TimeoutExpired) as ex:
         logfunc(f"ERROR: ssh did not open the connection of the slot group: {ex}")
+        return False
 
 
 def run_rsync(
@@ -239,54 +359,238 @@ def run_rsync(
 
     logfunc(" ".join(copycommand))
 
-    proc = subprocess.Popen(
-        copycommand,
-        shell=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        # replace, not the default strict: one byte of non-UTF-8 in the remote output
-        # (a Latin-1 filename, a binary fragment on stderr) made communicate() raise
-        # UnicodeDecodeError out of the worker, which then died before mark_finished.
-        # The row keeps finishtimestamp NULL, so the task is dispatched again on every
-        # pass, forever, with no error_msg to say why.
-        errors="replace",
-        bufsize=1,
-        universal_newlines=True,
-    )
-
     try:
-        # without a timeout an rsync against a wedged host blocks the worker slot indefinitely
-        stdout, stderr = proc.communicate(timeout=TASK_MAXTIME_SECONDS)
+        # Without a timeout, an rsync to a host that does not reply holds the slot without a limit.
+        # At the timeout, subprocess.run kills the process and reaps it.
+        result = subprocess.run(
+            copycommand,
+            capture_output=True,
+            encoding="utf-8",
+            # replace, not the default strict: one byte that is not UTF-8 in the remote output
+            # (a Latin-1 filename, a binary fragment on stderr) raises UnicodeDecodeError. The
+            # slot then ends before mark_finished, and the task has no error_msg to say why.
+            errors="replace",
+            timeout=TASK_MAXTIME_SECONDS,
+            check=False,
+        )
     except subprocess.TimeoutExpired:
         logfunc(f"ERROR: rsync timed out after {TASK_MAXTIME_SECONDS:.0f} seconds")
-        proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=10)  # reap the process to avoid leaving a zombie
         return None
 
-    if stdout:
-        for line in stdout.split("\n"):
-            logfunc(f"STDOUT: {line}")
+    for line in result.stdout.split("\n") if result.stdout else []:
+        logfunc(f"STDOUT: {line}")
 
-    if stderr:
-        for line in stderr.split("\n"):
-            logfunc(f"STDERR: {line}")
+    for line in result.stderr.split("\n") if result.stderr else []:
+        logfunc(f"STDERR: {line}")
 
-    if proc.returncode != 0:
-        logfunc(f"ERROR: rsync exited with code {proc.returncode}")
+    if result.returncode != 0:
+        logfunc(f"ERROR: rsync exited with code {result.returncode}")
 
-    return proc.returncode
+    return result.returncode
+
+
+def replace_lost_connection() -> None:
+    """Close the database connection of this process if it is not usable, so that the next query opens a new one.
+
+    Django does this at the start and at the end of each request, and the task runner has no
+    request. Without it, a connection that the server closed (for example at a restart of the
+    database) stays in the process, and each later query raises OperationalError.
+
+    Not inside a transaction: there, the close would end the transaction of the caller. The main
+    loop and the polls of a slot call this outside a transaction, and a test that runs in a
+    transaction keeps its connection.
+    """
+    if not transaction.get_connection().in_atomic_block:
+        close_old_connections()
+
+
+def remote_pidfile(taskid: int, token: str) -> str:
+    """Return the remote file of one attempt that holds the session id of its remote command; see stop_remote_job.
+
+    The token is new for each attempt. Thus the file of an attempt is not the file of a different
+    attempt of the same task, which a new task runner can start while the old slot still stops.
+    """
+    return f"{REMOTE_RESULT_DIR}/{jobfilename(taskid, f'.{token}.pid')}"
+
+
+def remote_stopfile(taskid: int, token: str) -> str:
+    """Return the remote file that tells the remote command of one attempt not to start; see stop_remote_job.
+
+    The name does not start with the name of the job. Thus the removal of the files of a cancelled
+    task in stop_remote_job does not remove this file.
+    """
+    return f"{REMOTE_RESULT_DIR}/stop.{jobfilename(taskid, f'.{token}')}"
+
+
+def stop_remote_job(
+    taskid: int, token: str, slotid: int | None, logfunc: t.Callable[[t.Any], None], *, delete_files: bool
+) -> None:
+    """Stop the remote command of one attempt on sc01 if it still runs.
+
+    A kill of the local ssh client does not stop the remote command. The session has no tty, so
+    sshd sends no signal to its processes when the client goes, and they run to their end or to
+    the time limit of timeout. The remote command writes the id of its session to its pid file
+    (see remote_pidfile), and this function stops each process of that session. The session
+    must have a process whose arguments hold the token. Thus a session id that a different
+    command uses now is not stopped.
+
+    The stop can come before the remote command writes its pid file, and sshd can start the
+    command after the stop. Thus this function first writes the stop file of the attempt (see
+    remote_stopfile), and the remote command ends at once if it finds this file after it writes
+    its pid file. Because of this order, either the remote command finds the stop file, or this
+    function finds the pid file. The stop file stays, because the remote command can start after
+    this function ends. The hourly maintenance removes it later; see remove_old_remote_files.
+
+    With delete_files, the remote files of the task go also: the task has no row, and nothing
+    collects them. Without it, only the pid file goes, because the next attempt of the task
+    writes the same file names.
+
+    The stop uses the stop connection of the group of the slot; see ssh_connection_name.
+    """
+    sshoptions = ssh_options(slotid, logfunc, stop=True)
+    if slotid is not None:
+        if not sshoptions:
+            # An ssh with no options can open a connection of its own; see SSH_NO_OWN_CONNECTION.
+            logfunc("ERROR: the slot has no stop connection, so the remote command was not stopped")
+            return
+        open_ssh_master(slotid, sshoptions, logfunc, stop=True)
+
+    pidfile = remote_pidfile(taskid, token)
+    # The command prints STOP_MARKER only when it sends the signal. Its exit code is the code of
+    # the last rm, so the code does not tell if a remote command ran.
+    command = (
+        f"touch {remote_stopfile(taskid, token)}; "
+        f'p={pidfile}; if [ -s "$p" ]; then s=$(cat "$p"); '
+        f'if ps -s "$s" -o args= 2>/dev/null | grep -q -F {token}; then pkill -TERM -s "$s" && echo {STOP_MARKER}; '
+        'fi; fi; rm -f "$p"'
+    )
+    if delete_files:
+        command += f"; rm -rf {REMOTE_RESULT_DIR}/{jobfilename(taskid)}.* {REMOTE_RESULT_DIR}/task{taskid:05d}"
+
+    try:
+        result = subprocess.run(
+            ["ssh", *sshoptions, REMOTE_SERVER, command],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=REMOTE_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        logfunc(f"ERROR: the stop of the remote command took more than {REMOTE_STOP_TIMEOUT_SECONDS:.0f}s")
+        return
+
+    if result.returncode == 0:
+        stopped = "Stopped the remote command" if STOP_MARKER in result.stdout else "No remote command ran"
+        logfunc(f"{stopped}{', and deleted the remote files' if delete_files else ''}")
+    else:
+        logfunc(f"ERROR: could not stop the remote command (exit code {result.returncode}): {result.stderr.strip()}")
+
+
+def remove_old_remote_files(logfunc: t.Callable[[t.Any], None]) -> None:
+    """Remove the old files and directories of the tasks from the remote result directory.
+
+    A stop, a local time limit, a failed connection and a failed copy keep the remote files of an
+    attempt for the next attempt (see runtask). If the user deletes the task before that attempt,
+    no other step removes them.
+
+    The command removes only the names that the task runner writes: the files of jobfilename, the
+    stop files of remote_stopfile, and the task directories of SSOSTACK. Each entry must be older
+    than REMOTE_FILE_MAX_AGE_SECONDS. The command uses the stop connection of the first group of
+    slots (see ssh_connection_name), because the task runner opens no other connection to sc01.
+    A failure only writes a log line.
+    """
+    sshoptions = ssh_options(0, logfunc, stop=True)
+    if not sshoptions:
+        # An ssh with no options can open a connection of its own; see SSH_NO_OWN_CONNECTION.
+        logfunc("ERROR: there is no stop connection, so the old remote files stay")
+        return
+    if not open_ssh_master(0, sshoptions, logfunc, stop=True):
+        return
+
+    # find gives each name to rm after its test, and -maxdepth 1 keeps find out of the directories
+    # that rm removes. The regular expressions match the full path, and they have the same meaning
+    # for GNU find and BSD find.
+    command = (
+        f"find {REMOTE_RESULT_DIR} -mindepth 1 -maxdepth 1 "
+        r"\( -regex '.*/job[0-9][0-9]*\..*' -o -regex '.*/stop\.job[0-9][0-9]*\..*' "
+        r"-o -regex '.*/task[0-9][0-9]*' \) "
+        f"-mmin +{REMOTE_FILE_MAX_AGE_SECONDS // 60} -print -exec rm -rf -- {{}} +"
+    )
+    try:
+        result = subprocess.run(
+            ["ssh", *sshoptions, REMOTE_SERVER, command],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=REMOTE_STOP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as ex:
+        logfunc(f"ERROR: could not remove the old remote files: {ex}")
+        return
+
+    if result.returncode != 0:
+        logfunc(
+            f"ERROR: could not remove the old remote files (exit code {result.returncode}): {result.stderr.strip()}"
+        )
+        return
+
+    logfunc(
+        f"Removed {len(result.stdout.splitlines())} remote files and directories that are older than "
+        f"{REMOTE_FILE_MAX_AGE_SECONDS // 3600} hours"
+    )
+
+
+def request_stop(signum: int, frame: object) -> None:
+    """Handle a stop signal in a slot process.
+
+    In an attempt, the signal only sets _stop_requested. The poll loop of runtask then stops the
+    remote command and ends the attempt; see attempt_must_stop. After the remote command ended, the
+    slot records the result that it collected, and then it ends. Outside an attempt, the slot ends
+    at once, as with the default action of the signal.
+    """
+    global _stop_requested  # noqa: PLW0603
+    _stop_requested = True
+    if not _defer_stop:
+        raise SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def stop_signals_deferred() -> t.Generator[None]:
+    """Make a stop signal wait for the end of the block; see request_stop.
+
+    A nested block keeps the deferral of the outer block.
+    """
+    global _defer_stop  # noqa: PLW0603
+    outer = _defer_stop
+    _defer_stop = True
+    try:
+        yield
+    finally:
+        _defer_stop = outer
+
+
+def attempt_must_stop() -> bool:
+    """Return whether this slot must stop its attempt, after a stop signal or the end of the main process.
+
+    A slot process outlives a kill of the main process alone. The next task runner then finds
+    the attempt open, and it starts the task again. Without this check, the old slot also
+    continues, and two remote commands of the task write the same files.
+    """
+    if _stop_requested:
+        return True
+
+    parent = mp.parent_process()
+    return parent is not None and not parent.is_alive()
 
 
 def task_exists(taskid: int) -> bool:
     """Return true if the task exists in the database."""
-    try:
-        Task.objects.all().get(id=taskid)
-    except (ObjectDoesNotExist, IndexError):
-        return False
-
-    return True
+    # a slot polls this during an attempt that can last hours, so it is the place where a slot
+    # finds a connection that the database closed
+    replace_lost_connection()
+    return Task.objects.filter(id=taskid).exists()
 
 
 def remove_task_resultfiles(taskid: int, logfunc: t.Callable[[t.Any], None] = log_general) -> None:
@@ -314,16 +618,10 @@ def remote_result_filename(task) -> str | None:
 
     A task can produce several files, but this is the one that has to exist.
     """
-    if task.request_type == "FP":
-        return jobfilename(task.id, ".txt")
-    if task.request_type == "IMGZIP":
-        # the remote script names the zip after the data file it is given, which is uploaded under
-        # this task's own name below
-        return jobfilename(task.id, ".zip")
-    if task.request_type == "SSOSTACK":
-        return jobfilename(task.id, ".fits")
-
-    return None
+    # IMGZIP: the remote script names the zip after the data file that it gets, which runtask
+    # uploads under the name of this task
+    suffix = {"FP": ".txt", "IMGZIP": ".zip", "SSOSTACK": ".fits"}.get(task.request_type)
+    return None if suffix is None else jobfilename(task.id, suffix)
 
 
 def build_fp_command(task, remoteresultfile: Path) -> str:
@@ -362,7 +660,7 @@ def build_fp_command(task, remoteresultfile: Path) -> str:
 
     atlascommand += " | sort -n"
     atlascommand += f" | tee {remoteresultfile}; "
-    atlascommand += f"~/atlas_gettaskimage.py {remoteresultfile}"
+    atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimage.py {remoteresultfile}"
     atlascommand += " red" if task.use_reduced else " diff"
 
     return atlascommand
@@ -371,10 +669,10 @@ def build_fp_command(task, remoteresultfile: Path) -> str:
 def build_ssostack_command(task, remoteresultfile: Path, remotedatafile: Path, remotetaskdir: Path) -> str:
     """Return the remote shell command for a solar system object image stack task."""
     atlascommand = f"/atlas/bin/stack_rock.sh '{task.mpc_name}'"
-    atlascommand += (  # stack_rock.sh doesn't support float mjds
-        f" {float(task.mjd_min) if task.mjd_min else 0:.0f}"
-    )
-    atlascommand += f" {float(task.mjd_max) if task.mjd_max else mjdnow():.0f}"
+    # stack_rock.sh accepts only whole MJDs. The range rounds outward, and thus it contains each
+    # day of the requested range.
+    atlascommand += f" {math.floor(float(task.mjd_min)) if task.mjd_min else 0}"
+    atlascommand += f" {math.ceil(float(task.mjd_max) if task.mjd_max else mjdnow())}"
     atlascommand += f" outdir={remotetaskdir}"
     # 2026-06-03 KWS Need to add tdo to sites. The whole command is passed to ssh as a single
     # argument and evaluated by one remote shell, so plain quotes are what's needed here:
@@ -383,7 +681,7 @@ def build_ssostack_command(task, remoteresultfile: Path, remotedatafile: Path, r
         atlascommand += " sites='hko mlo chl sth tdo'"
     atlascommand += f" | tee {remotedatafile}; "
     atlascommand += f" mv {remotetaskdir}/*.fits {remoteresultfile}; "
-    atlascommand += f"~/atlas_gettaskimage_ssostack.py {remoteresultfile}; "
+    atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimage_ssostack.py {remoteresultfile}; "
     atlascommand += f" rm -rf {remotetaskdir}"
 
     return atlascommand
@@ -426,6 +724,94 @@ def result_file_problem(localresultfile: Path) -> str | None:
     return None
 
 
+def note_connection_failure() -> None:
+    """Make run_slot keep the slot busy after this attempt; see pause_after_connection_failure."""
+    global connection_failed  # noqa: PLW0603
+    connection_failed = True
+
+
+def copy_with_rsync(
+    copycommand: list[str], logfunc: t.Callable[[t.Any], None], sshoptions: t.Sequence[str], slotid: int | None
+) -> int | None:
+    """Run run_rsync, and run it again when its ssh session fails. Return the last exit code.
+
+    sshd can refuse the session on a full connection; see SSH_NO_OWN_CONNECTION. The connection
+    can also close, and then each new try opens it again first. After the last try, a failed
+    session is a failed connection of the attempt.
+    """
+    code = None
+    for trynumber in range(1, RSYNC_CONNECTION_TRIES + 1):
+        code = run_rsync(copycommand, logfunc, sshoptions)
+        if code not in RSYNC_CONNECTION_FAILED_CODES:
+            return code
+        # After a stop of the task runner, the next task runner can start the task again. A new
+        # try can then find the remote files of the new attempt, or find them gone.
+        if trynumber == RSYNC_CONNECTION_TRIES or attempt_must_stop():
+            break
+        logfunc(f"The ssh session of the copy failed. The copy starts again in {RSYNC_RETRY_WAIT_SECONDS:.0f} seconds.")
+        time.sleep(RSYNC_RETRY_WAIT_SECONDS)
+        if slotid is not None:
+            open_ssh_master(slotid, sshoptions, logfunc)
+
+    note_connection_failure()
+    return code
+
+
+def download_task_files(
+    copies: t.Sequence[tuple[Path, Path]],
+    token: str,
+    logfunc: t.Callable[[t.Any], None],
+    sshoptions: t.Sequence[str],
+    slotid: int | None,
+) -> bool:
+    """Move each remote file to its local path. Return whether all the copies succeeded.
+
+    Each pair is a remote file and its local path, and the first pair is the result file. rsync
+    deletes each remote file after its copy. The copies go to a staging directory of the attempt,
+    next to each local path. The local paths change only after the last copy succeeded.
+
+    After a restart, the old slot can continue its copies while a new attempt runs the same task.
+    The two attempts use the same local paths. The staging directories keep the files of a failed
+    attempt away from the result of the other attempt.
+    """
+    stagingdirs: dict[Path, Path] = {}
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for remotefile, localpath in copies:
+            if localpath.parent not in stagingdirs:
+                localpath.parent.mkdir(parents=True, exist_ok=True)
+                # the pattern of remove_task_resultfiles does not match this name, and the token
+                # is not known outside the attempt
+                stagingdir = localpath.parent / f".attempt_{token}"
+                stagingdir.mkdir()
+                stagingdirs[localpath.parent] = stagingdir
+
+            stagedfile = stagingdirs[localpath.parent] / localpath.name
+            copycommand = ["rsync", "--remove-source-files", f"{REMOTE_SERVER}:{remotefile}", str(stagedfile)]
+            code = copy_with_rsync(copycommand, logfunc, sshoptions, slotid)
+            if code not in {0, RSYNC_ABSENT_FILE_CODE}:
+                # A failed session also stops the next copies, because they use the same
+                # connection. A finish now gives a task with no image or no error text, and
+                # nothing copies the remote files later. Thus the task gets a new attempt.
+                logfunc("ERROR: a copy from sc01 failed, so the task will be retried")
+                return False
+            if code == RSYNC_ABSENT_FILE_CODE and attempt_must_stop():
+                # After a stop, the next task runner can run the task again, and its copies remove
+                # the remote files. The file can then be absent because the new attempt has it.
+                logfunc("ERROR: a remote file is absent after a stop of the task runner, so the task will be retried")
+                return False
+            staged.append((stagedfile, localpath))
+
+        # The result file goes last. A file that it finds is then a file of the same attempt.
+        for stagedfile, localpath in reversed(staged):
+            if stagedfile.exists():
+                stagedfile.replace(localpath)
+        return True
+    finally:
+        for stagingdir in stagingdirs.values():
+            shutil.rmtree(stagingdir, ignore_errors=True)
+
+
 def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str | None]:
     """Run the forced photometry on atlas sc01 and retrieve the result.
 
@@ -440,10 +826,26 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
         return None, None
 
     sshoptions = ssh_options(slotid, logfunc)
-    if slotid is not None and sshoptions:
-        open_ssh_master(slotid, sshoptions, logfunc)
+    # A slot uses only its two shared connections. Without them, the attempt starts no command:
+    # an ssh with no options can open a connection of its own, and many slots then make sc01 reset
+    # all new connections. A remote command that no stop can reach keeps its session until it ends.
+    stopoptions = ssh_options(slotid, logfunc, stop=True) if slotid is not None and sshoptions else []
 
-    remoteresultdir = Path("~/atlasserver/results/")
+    def connections_missing() -> tuple[None, None]:
+        logfunc("ERROR: the shared ssh connections of the slot are not open, so the attempt starts no command")
+        note_connection_failure()
+        return None, None
+
+    if slotid is not None and not (
+        sshoptions
+        and stopoptions
+        and open_ssh_master(slotid, sshoptions, logfunc)
+        # also checked again just before the launch; here, an IMGZIP attempt then uploads nothing
+        and open_ssh_master(slotid, stopoptions, logfunc, stop=True)
+    ):
+        return connections_missing()
+
+    remoteresultdir = Path(REMOTE_RESULT_DIR)
     remotetaskdir = remoteresultdir / f"task{task.id:05d}"
     remoteresultfile = Path(remoteresultdir, filename)
     # the IMGZIP and SSOSTACK tasks use this file. The FP tasks do not use it.
@@ -452,7 +854,16 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
     localresultfile = Path(settings.RESULTS_DIR, filename)
     settings.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    atlascommand = f"nice -n 19 timeout {TASK_MAXTIME_SECONDS:.1f}s "
+    # The remote command writes the id of its session first, so that a cancel can stop it. Then it
+    # ends if a stop came before it started. See stop_remote_job. sshd makes the remote shell the
+    # leader of a new session, so $$ is that id.
+    token = uuid.uuid4().hex
+    pidfile = remote_pidfile(task.id, token)
+    stopfile = remote_stopfile(task.id, token)
+    atlascommand = (
+        f"echo $$ > {pidfile}; if [ -e {stopfile} ]; then rm -f {pidfile} {stopfile}; exit 143; fi; "
+        f"nice -n 19 timeout {TASK_MAXTIME_SECONDS:.1f}s "
+    )
     if task.request_type == "FP":
         atlascommand += build_fp_command(task, remoteresultfile=remoteresultfile)
 
@@ -470,12 +881,17 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
             return None, "The forced photometry data file for the parent task is no longer available."
 
         # copy out the FP data file first, so that it's available on sc01 for the image gathering script
-        if run_rsync(["rsync", str(localdatafile), f"{REMOTE_SERVER}:{remotedatafile}"], logfunc, sshoptions) != 0:
+        if (
+            copy_with_rsync(
+                ["rsync", str(localdatafile), f"{REMOTE_SERVER}:{remotedatafile}"], logfunc, sshoptions, slotid
+            )
+            != 0
+        ):
             # without the data file the remote script cannot select any images, so retry later
             # instead of burning a remote run that is certain to fail
             return None, None
 
-        atlascommand += f"~/atlas_gettaskimages.py {remotedatafile}"
+        atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimages.py {remotedatafile}"
         atlascommand += " red" if task.use_reduced else " diff"
 
     elif task.request_type == "SSOSTACK":
@@ -486,58 +902,89 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
             remotetaskdir=remotetaskdir,
         )
 
+    # the exit status of the command of the task, and not of the removal of the pid file
+    atlascommand = f"{atlascommand.rstrip().rstrip(';')}; status=$?; rm -f {pidfile}; exit $status"
+
+    # The stop connection opens again now: after the upload of an IMGZIP task, which can take a
+    # long time, and before the remote command. Then SSH_STOP_CONTROL_PERSIST starts at the launch. For
+    # an open connection, the check of open_ssh_master starts that time again, because the master
+    # counts the idle time from its last client. The connection does not open at the stop. At a
+    # restart, all the slots stop at the same time, and sc01 resets many new connections then.
+    if slotid is not None and not open_ssh_master(slotid, stopoptions, logfunc, stop=True):
+        return connections_missing()
+
     logfunc(f"Executing on {REMOTE_SERVER}: {atlascommand}")
 
-    proc = subprocess.Popen(
-        ["ssh", *sshoptions, f"{REMOTE_SERVER}", atlascommand],
-        shell=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        # replace, not the default strict: one byte of non-UTF-8 in the remote output
-        # (a Latin-1 filename, a binary fragment on stderr) made communicate() raise
-        # UnicodeDecodeError out of the worker, which then died before mark_finished.
-        # The row keeps finishtimestamp NULL, so the task is dispatched again on every
-        # pass, forever, with no error_msg to say why.
-        errors="replace",
-        bufsize=1,
-        universal_newlines=True,
-    )
+    # From here, a stop signal waits for the poll loop below, which stops the remote command before
+    # the slot ends. The deferral starts before the launch: a signal between the launch and the
+    # loop would otherwise end the slot and leave the remote command running.
+    with stop_signals_deferred():
+        if _stop_requested:
+            # the signal came before the launch, so no remote command runs
+            return None, None
 
-    starttime = time.perf_counter()
-    lastlogtime = 0.0
-    lastcancelcheck = 0.0
-    cancelled = False
-    timed_out = False
-    while not cancelled and not timed_out:
-        try:
-            proc.communicate(timeout=1)
+        proc = subprocess.Popen(
+            ["ssh", *sshoptions, f"{REMOTE_SERVER}", atlascommand],
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            # replace, for the reason in run_rsync
+            errors="replace",
+        )
 
-        except subprocess.TimeoutExpired:
-            now = time.perf_counter()
-            # the cancellation check is a database query, and the 1s communicate() timeout used to
-            # run one per second per slot. Across 16 slots that was ~16 queries/sec forever, and a
-            # single task at the 4 hour limit issued over ten thousand of them. Cancelling a task
-            # that has already been running for minutes is not more urgent than this.
-            if (now - lastcancelcheck) >= CANCEL_CHECK_SECONDS:
-                lastcancelcheck = now
-                cancelled = not task_exists(taskid=task.id)
-            timed_out = (now - starttime) >= (
-                TASK_MAXTIME_SECONDS + 30
-            )  # give a little extra time for cleanup after timeout
-            if (now - lastlogtime) >= 10:
-                logfunc(f"ssh has been running for {now - starttime:.0f} seconds        ")
-                lastlogtime = now
-        else:
-            break
+        starttime = time.perf_counter()
+        lastlogtime = 0.0
+        lastcancelcheck = 0.0
+        cancelled = False
+        timed_out = False
+        stopping = False
+        while not cancelled and not timed_out and not stopping:
+            try:
+                proc.communicate(timeout=1)
 
-    if cancelled or timed_out:
-        if timed_out:
-            logfunc(f"ERROR: ssh was killed after exceeding TASKMAXTIME limit of {TASK_MAXTIME_SECONDS:.0f} seconds")
-        os.kill(proc.pid, SIGTERM)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=10)  # reap the process to avoid leaving a zombie
-        return None, None  # don't finish with an error message, because we'll retry it later
+            except subprocess.TimeoutExpired:
+                now = time.perf_counter()
+                # the cancellation check is a database query, and the 1s communicate() timeout used
+                # to run one per second per slot. Across 16 slots that was ~16 queries/sec forever,
+                # and a single task at the 4 hour limit issued over ten thousand of them. Cancelling
+                # a task that has already been running for minutes is not more urgent than this.
+                if (now - lastcancelcheck) >= CANCEL_CHECK_SECONDS:
+                    lastcancelcheck = now
+                    try:
+                        cancelled = not task_exists(taskid=task.id)
+                    except (DatabaseError, InterfaceError) as ex:
+                        # The slot continues to supervise the remote command, and it checks again
+                        # after the interval. If the slot ended here, the remote command would run
+                        # on, and a retry would start a second command that writes the same files.
+                        logfunc(f"ERROR: could not check if the task exists: {ex}")
+                # no query: a flag and a pipe of the parent process
+                stopping = attempt_must_stop()
+                timed_out = (now - starttime) >= (
+                    TASK_MAXTIME_SECONDS + 30
+                )  # give a little extra time for cleanup after timeout
+                if (now - lastlogtime) >= 10:
+                    logfunc(f"ssh has been running for {now - starttime:.0f} seconds        ")
+                    lastlogtime = now
+            else:
+                break
+
+        if cancelled or timed_out or stopping:
+            if timed_out:
+                logfunc(
+                    f"ERROR: ssh was killed after exceeding TASKMAXTIME limit of {TASK_MAXTIME_SECONDS:.0f} seconds"
+                )
+            elif stopping:
+                logfunc("The task runner stops, so this slot stops its attempt")
+            os.kill(proc.pid, SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)  # reap the process to avoid leaving a zombie
+
+            # The kill above stops only the local ssh client. At a timeout, the remote timeout
+            # stopped only the first command, and the commands after it can still run. A
+            # cancelled task has no row, so its files go too.
+            stop_remote_job(task.id, token, slotid, logfunc, delete_files=cancelled)
+            return None, None  # don't finish with an error message, because we'll retry it later
 
     stdout, stderr = proc.communicate()
     logfunc(f"ssh finished after running for {time.perf_counter() - starttime:.1f} seconds")
@@ -547,6 +994,11 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
         # already, empty, and collecting it would finish the task with "No data returned" for a
         # target that has data; a retry runs the command again
         logfunc("ERROR: the ssh connection failed, so the task will be retried")
+        note_connection_failure()
+        # The remote command has no tty, so it continues without its connection. The retry would
+        # then run a second remote command that writes the same files. The stop fails while sc01
+        # is not reachable, and then the remote command runs to its end.
+        stop_remote_job(task.id, token, slotid, logfunc, delete_files=False)
         return None, None
 
     if stdout:
@@ -558,52 +1010,31 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
             logfunc(f"{REMOTE_SERVER} STDERR: {line}")
 
     if not task_exists(taskid=task.id):  # check if the task was cancelled
+        # the remote command ended, and nothing collects its files
+        stop_remote_job(task.id, token, slotid, logfunc, delete_files=True)
         return None, None
 
-    # copy files from sc01 to local machine, deleting the remote files after successful copy
+    # Move the files of the task from sc01: pairs of the remote file and its local path. The
+    # result file is first; see download_task_files.
     if task.request_type == "FP":
-        copycommands = [
-            # move the jpg task image from sc01 (deleting the remote file)
-            ["rsync", "--remove-source-files", f"{REMOTE_SERVER}:{remoteresultfile}", str(localresultfile)],
-            [
-                "rsync",
-                "--remove-source-files",
-                f"{REMOTE_SERVER}:{Path(remoteresultdir / filename).with_suffix('.jpg')}",
-                str(settings.RESULTS_DIR),
-            ],
+        copies = [
+            (remoteresultfile, localresultfile),
+            (remoteresultfile.with_suffix(".jpg"), localresultfile.with_suffix(".jpg")),
         ]
     elif task.request_type == "SSOSTACK":
-        # move the stack *.fits, *.jpg and *.txt data from sc01 (deleting the remote files)
-        copycommands = [
-            ["rsync", "--remove-source-files", f"{REMOTE_SERVER}:{remoteresultfile}", str(settings.RESULTS_DIR)],
-            [
-                "rsync",
-                "--remove-source-files",
-                f"{REMOTE_SERVER}:{Path(remoteresultfile).with_suffix('.jpg')}",
-                str(settings.RESULTS_DIR),
-            ],
-            ["rsync", "--remove-source-files", f"{REMOTE_SERVER}:{remotedatafile}", str(settings.RESULTS_DIR)],
+        copies = [
+            (remoteresultfile, localresultfile),
+            (remoteresultfile.with_suffix(".jpg"), localresultfile.with_suffix(".jpg")),
+            (remotedatafile, Path(settings.RESULTS_DIR, remotedatafile.name)),
         ]
     else:  # IMGZIP
-        # move the image zip from sc01 (deleting the remote file)
-        copycommands = [
-            ["rsync", "--remove-source-files", f"{REMOTE_SERVER}:{remoteresultfile}", str(settings.RESULTS_DIR)]
-        ]
-        # the data file is collected from the remote host too, so it does not accumulate there.
-        # Into the private input directory, never the results directory: the web server serves
-        # that one, and this file is a copy of a data file the parent may since have deleted.
-        settings.TASK_INPUTS_DIR.mkdir(parents=True, exist_ok=True)
-        copycommands.append(
-            [
-                "rsync",
-                "--remove-source-files",
-                f"{REMOTE_SERVER}:{remotedatafile}",
-                str(task.inputfile()),
-            ]
-        )
+        # The data file comes back too, so it does not stay on the remote host. It goes into the
+        # private input directory, never the results directory: the web server serves that one,
+        # and this file is a copy of a data file that the parent may have deleted.
+        copies = [(remoteresultfile, localresultfile), (remotedatafile, task.inputfile())]
 
-    for copycommand in copycommands:
-        run_rsync(copycommand, logfunc, sshoptions)
+    if not download_task_files(copies, token, logfunc, sshoptions, slotid):
+        return None, None
 
     # got an error message (probably no observations in time range) and no fits file, but task is completed
     if task.request_type == "SSOSTACK" and (
@@ -611,7 +1042,8 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
     ):
         # the fallback matters: an empty error message is falsy, and the task would be retried
         # forever instead of being marked as finished
-        errortext = localresultfile.with_suffix(".txt").read_text()[:512].strip()
+        # replace, for the reason in run_rsync
+        errortext = localresultfile.with_suffix(".txt").read_text(encoding="utf-8", errors="replace")[:512].strip()
         return localresultfile, errortext or "No image stack was produced."
 
     if not localresultfile.exists():
@@ -729,19 +1161,45 @@ def notify_finished(task, logfunc) -> None:
     send_email_if_needed(task=task, logfunc=logfunc)
 
 
-def send_email_if_needed(task, logfunc) -> None:
-    """Send an email to the user if requested and all tasks in the batch are finished."""
+def email_refusal_is_permanent(ex: Exception) -> bool:
+    """Return True if the mail server refused the email with a permanent reply (a 5xx code).
+
+    A new try of such an email gets the same refusal, and the maintenance tries each hour. Thus the
+    batch keeps its marker. Examples are an address that does not exist and an email that is too large.
+
+    Each other error gets a new try, because it can go away. Examples are:
+
+    - no connection, a time limit, or a closed connection;
+    - a temporary reply (a 4xx code);
+    - an attachment that went before the attachment step;
+    - an error of the configuration of this server: a refused login or a refused sender address.
+    """
+    if isinstance(ex, smtplib.SMTPRecipientsRefused):
+        codes = [code for code, _message in ex.recipients.values()]
+        return bool(codes) and all(500 <= code < 600 for code in codes)
+
+    if isinstance(ex, (smtplib.SMTPAuthenticationError, smtplib.SMTPSenderRefused)):
+        return False
+
+    return isinstance(ex, smtplib.SMTPResponseException) and 500 <= ex.smtp_code < 600
+
+
+def send_email_if_needed(task, logfunc) -> bool:
+    """Send an email to the user if requested and all tasks in the batch are finished.
+
+    Return True if this call sent the email.
+    """
     if not task.send_email:
         logfunc(f"Completed successfully ({task.user.username} did not request an email)")
-        return
+        return False
 
     if task.from_api:
         logfunc("Requested email for an API-originated task (not sending email)")
-        return
+        return False
 
     if not task.user.email:
         logfunc(f"Tasked completed ok, but user {task.user.username} has no email address!")
-        return
+        return False
 
     # if we find an unfinished task in the same batch, hold off sending the email.
     # same batch here is defined as being queued by the same user with identical timestamps
@@ -750,14 +1208,18 @@ def send_email_if_needed(task, logfunc) -> None:
 
     taskdesclist = []
     localresultfilelist = []
-    batchtasks = Task.objects.all().filter(user_id=task.user_id, send_email=True, timestamp=task.timestamp)
+    # Not the archived tasks: their user deleted them, and the email must not show them. An archived
+    # task is always finished, because a delete removes the row of an unfinished task.
+    batchtasks = Task.live().filter(user_id=task.user_id, send_email=True, timestamp=task.timestamp)
+    batchtaskids = []
 
     for batchtask in batchtasks:
         batchtaskcount += 1
+        batchtaskids.append(batchtask.id)
         if not batchtask.finishtimestamp and batchtask.id != task.id:
             batchtasks_unfinished += 1
         else:
-            localresultfile = localresultfileprefix(batchtask.id) + ".txt"
+            localresultfile = Path(settings.RESULTS_DIR, jobfilename(batchtask.id, ".txt"))
             strtask = (
                 f"Task {batchtask.id}: {batchtask.describe_target()} "
                 f"{'img_reduced' if batchtask.use_reduced else 'img_difference'} "
@@ -772,50 +1234,123 @@ def send_email_if_needed(task, logfunc) -> None:
 
     if batchtasks_unfinished == 0:
         # Two tasks of one batch can finish in two slots at the same time. Each slot then finds
-        # no unfinished task in the batch. The update below changes rows for the first slot only,
-        # and thus only that slot sends the email.
-        if not batchtasks.filter(email_sent=False).update(email_sent=True):
+        # no unfinished task in the batch. The lock and the update below change rows for the first
+        # slot only, and thus only that slot sends the email. The ids are the rows that this call
+        # marks, and a failed send removes the marker from these rows only.
+        with transaction.atomic():
+            markedids = list(
+                Task.objects.select_for_update()
+                .filter(id__in=batchtaskids, email_sent=False)
+                .values_list("id", flat=True)
+            )
+            marked = Task.objects.filter(id__in=markedids, email_sent=False).update(email_sent=True)
+        if not marked:
             logfunc("A different slot sends the email for this batch")
-            return
+            return False
 
         logfunc(f"Sending email to {task.user.email} containing {batchtaskcount} tasks")
 
-        message = EmailMessage(
-            subject="ATLAS forced photometry results",
-            body=("Your forced photometry results are available for:\n\n" + "\n".join(taskdesclist) + "\n\n"),
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            to=[task.user.email],
-        )
-
-        attach_size_mb = 0.0
-
-        for localresultfile in localresultfilelist:
-            if Path(localresultfile).exists():
-                filesize_mb = Path(localresultfile).stat().st_size / 1024.0 / 1024.0
-                if (attach_size_mb + filesize_mb) < 22:
-                    attach_size_mb += filesize_mb
-                    message.attach_file(localresultfile)
-
-        for localresultfile in localresultfilelist:
-            pdfpath = Path(localresultfile).with_suffix(".pdf")
-            if pdfpath.exists():
-                filesize_mb = Path(pdfpath).stat().st_size / 1024.0 / 1024.0
-                if (attach_size_mb + filesize_mb) < 22:
-                    attach_size_mb += filesize_mb
-                    message.attach_file(str(pdfpath))
-
+        # An error must not go out of this function. In a slot process, the error would end the
+        # process with the marker set. In the maintenance, it would stop the emails of the other batches.
         try:
+            message = EmailMessage(
+                subject="ATLAS forced photometry results",
+                body=("Your forced photometry results are available for:\n\n" + "\n".join(taskdesclist) + "\n\n"),
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                to=[task.user.email],
+            )
+
+            # all the data files first, then the plots, while the total stays below 22 MB. A file
+            # can go between the check and the attachment.
+            attach_size_mb = 0.0
+            for attachment in [*localresultfilelist, *(path.with_suffix(".pdf") for path in localresultfilelist)]:
+                if attachment.exists():
+                    filesize_mb = attachment.stat().st_size / 1024.0 / 1024.0
+                    if (attach_size_mb + filesize_mb) < 22:
+                        attach_size_mb += filesize_mb
+                        message.attach_file(str(attachment))
+
             message.send()
-        except OSError as ex:
-            # smtplib.SMTPException is a subclass of OSError, thus this clause also catches it.
-            # a refused recipient or an unreachable mail server must not propagate: it would kill
-            # the worker before the task is marked finished, and the task would be re-run forever
-            logfunc(f"ERROR: could not send email to {task.user.email}: {ex}")
-    else:
-        logfunc(
-            f"Waiting to send email until remaining {batchtasks_unfinished} "
-            f"of {batchtaskcount} batched tasks are finished."
+        except Exception as ex:  # noqa: BLE001 (the slot process must continue; see above)
+            if email_refusal_is_permanent(ex):
+                logfunc(
+                    f"ERROR: could not send email to {task.user.email}: {ex}. "
+                    "The refusal is permanent, so the task runner does not try again."
+                )
+                return False
+
+            logfunc(
+                f"ERROR: could not send email to {task.user.email}: {ex}. The maintenance tries again within an hour."
+            )
+            # The maintenance sends the email of each finished batch with no marker; see
+            # send_pending_batch_emails.
+            try:
+                Task.objects.filter(id__in=markedids).update(email_sent=False)
+            except (DatabaseError, InterfaceError) as dbex:
+                logfunc(f"ERROR: could not remove the email marker of the batch: {dbex}")
+            return False
+        return True
+
+    logfunc(
+        f"Waiting to send email until remaining {batchtasks_unfinished} of {batchtaskcount} batched tasks are finished."
+    )
+    return False
+
+
+def send_pending_batch_emails(logfunc=log_general, heartbeat: t.Callable[[], None] | None = None) -> int:
+    """Send the email of each batch whose last task went before it finished. Return the number of emails sent.
+
+    A slot sends the email of a batch when it finishes the last unfinished task of the batch; see
+    send_email_if_needed. When that task goes before it finishes (its user cancels it, or the
+    maintenance deletes it), no slot finishes the batch, and the email of the finished tasks does
+    not go. This step finds the batches with a finished task that has no email and with no
+    unfinished task, and sends their email. The email_sent marker of send_email_if_needed makes
+    sure that one batch gets one email, also when a slot finishes a task of it at the same time.
+
+    A task from before the email_sent field can have email_sent False for a batch that got its
+    email. Migration 0013 marked the finished tasks of each complete batch, so such a task does
+    not get a second email.
+
+    `heartbeat` is called before each send, as in remove_old_tasks: each send waits for the mail
+    server, and this runs in the main loop.
+    """
+    # a batch that still has an unfinished task gets its email when a slot finishes that task
+    unfinished = Task.objects.filter(
+        user_id=models.OuterRef("user_id"),
+        timestamp=models.OuterRef("timestamp"),
+        send_email=True,
+        finishtimestamp__isnull=True,
+    )
+    candidates = (
+        Task.live()
+        .filter(
+            send_email=True,
+            from_api=False,
+            email_sent=False,
+            finishtimestamp__isnull=False,
+            user__is_active=True,
         )
+        .exclude(user__email="")
+        .exclude(models.Exists(unfinished))
+        .select_related("user")
+        .order_by("user_id", "timestamp", "id")
+    )
+
+    # one email for each batch: MySQL has no DISTINCT ON, so the first task of each batch is kept here
+    batches: set[tuple[int, dt.datetime]] = set()
+    sent = 0
+    for task in candidates:
+        batch = (task.user_id, task.timestamp)
+        if batch in batches:
+            continue
+        batches.add(batch)
+
+        if heartbeat is not None:
+            heartbeat()
+        if send_email_if_needed(task=task, logfunc=logfunc):
+            sent += 1
+
+    return sent
 
 
 def next_task(running_taskids: t.Iterable[int], running_userids: t.Iterable[int]) -> Task | None:
@@ -987,7 +1522,9 @@ def record_attempt_end(
     The marker of the attempt (Task.attempt_open) makes one record for one attempt. This function
     removes the marker, and it makes the record only if the marker was there. A second call for
     the same attempt thus adds no usage. A task that its user deleted has no row for a marker,
-    and its attempt always gets the record.
+    and its attempt always gets the record. Task.delete keeps such an attempt in a row of
+    DeletedTaskAttempt for a task runner that starts later. This function deletes that row, and
+    thus the later task runner makes no second record; see open_attempts.
 
     The marker and the two records are one transaction: an attempt has all of them or none of
     them. An error of the database goes to the caller.
@@ -997,6 +1534,7 @@ def record_attempt_end(
         if not marked and Task.objects.filter(pk=taskid).exists():
             return False
 
+        DeletedTaskAttempt.objects.filter(taskid=taskid).delete()
         taskqueue.charge_usage(userid, seconds, when=when)
         attempts = (
             Task.objects.filter(pk=taskid, finishtimestamp__isnull=True).values_list("attempt_count", flat=True).first()
@@ -1018,7 +1556,8 @@ def open_attempts(logfunc=log_general) -> list[EndedAttempt]:
     The main loop calls this before it starts a task and before it writes the status file. No
     slot process of this task runner exists at that time. Each attempt with the marker
     Task.attempt_open is thus an attempt of a task runner that stopped while the attempt had a
-    slot.
+    slot. Each row of DeletedTaskAttempt is such an attempt also: its user deleted the task, and
+    the marker went with the row of the task.
 
     The usage of such an attempt is the time from its start to its end:
 
@@ -1041,12 +1580,14 @@ def open_attempts(logfunc=log_general) -> list[EndedAttempt]:
     laststatus: dt.datetime | None = None
     try:
         laststatus = now - dt.timedelta(seconds=runnerstatus.read_status()[1])
-    except (OSError, KeyError, TypeError, ValueError):
+    except OSError, KeyError, TypeError, ValueError:
         logfunc("There is no status file of a task runner. An attempt with no end gets a record with no run time.")
 
     attempts: list[EndedAttempt] = []
     rows = Task.objects.filter(attempt_open=True).values_list("pk", "user_id", "starttimestamp", "finishtimestamp")
-    for taskid, userid, started, finished in rows:
+    # a deleted task did not finish
+    deleted = ((*row, None) for row in DeletedTaskAttempt.objects.values_list("taskid", "user_id", "started"))
+    for taskid, userid, started, finished in [*rows, *deleted]:
         end = finished or laststatus
         seconds = 0.0
         if end is not None and started is not None:
@@ -1192,30 +1733,52 @@ def run_slot(task, slotid: int, endedwall: t.Any = None) -> None:
     The main loop recorded the start; see start_in_slot. The time of the end goes to the main
     loop through the shared double, also when the attempt stops with an exception; see SlotClock.
     """
+    # SIGINT and SIGHUP come from `atlastaskrunner stop` and `restart`, to each process of the
+    # session of the task runner. A slot that ends at once leaves its remote command running.
+    for stopsignal in (SIGHUP, SIGINT, SIGTERM):
+        signal(stopsignal, request_stop)
+
+    global connection_failed  # noqa: PLW0603
+    connection_failed = False
     try:
-        do_task(task, slotid, started=True)
+        with stop_signals_deferred():
+            do_task(task, slotid)
     finally:
         if endedwall is not None:
             endedwall.value = time.time()
 
+    if connection_failed:
+        # After the end time: the usage of the user does not include the pause.
+        pause_after_connection_failure()
 
-def do_task(task, slotid: int, started: bool = False) -> None:
+
+def pause_after_connection_failure(sleep: t.Callable[[float], None] = time.sleep) -> None:
+    """Keep the slot busy for SSH_FAILURE_PAUSE_SECONDS, and stop at a stop signal or the end of the main process.
+
+    A stop signal outside an attempt ends the slot at once; see request_stop.
+    """
+    deadline = time.perf_counter() + SSH_FAILURE_PAUSE_SECONDS
+    while time.perf_counter() < deadline and not attempt_must_stop():
+        sleep(1.0)
+
+
+def do_task(task, slotid: int) -> None:
     """Run a task in a particular slot and send a result email if requested.
 
-    `started` is true when the caller has recorded the start of this attempt; see start_in_slot.
+    The caller recorded the start of this attempt; see start_in_slot.
     """
 
+    def slotlines(x) -> str:
+        # the main log holds the lines of all the slots, so each line names its slot
+        return "\n".join(f"slot {slotid:2d} task {task.id:05d}: {part}" for part in str(x).splitlines() or [""])
+
     def logfunc_slotonly(x) -> None:
-        log_general(f"slot {slotid:2d} task {task.id:05d}: {x}", suffix=f"_slot{slotid:02d}")
+        log_general(slotlines(x), suffix=f"_slot{slotid:02d}")
 
     def logfunc(x) -> None:
-        log_general(f"slot {slotid:2d} task {task.id:05d}: {x}", suffix=f"_slot{slotid:02d}")
-
+        logfunc_slotonly(x)
         # also log to the main process
-        log_general(f"slot {slotid:2d} task {task.id:05d}: {x}")
-
-    if not started:
-        mark_started(task)
+        log_general(slotlines(x))
 
     logfunc(f"Starting {'API' if task.from_api else 'web'} task for {task.user.username} ({task.user.email}):")
     for key, value in model_to_dict(task).items():
@@ -1228,6 +1791,14 @@ def do_task(task, slotid: int, started: bool = False) -> None:
     localresultfile, error_msg = runtask(task=task, logfunc=logfunc_slotonly, slotid=slotid)
 
     runtask_duration = time.perf_counter() - runtask_starttime
+
+    # Only an attempt with no result. A stop can come after the remote command ended, and then
+    # runtask collected a result that the code below records.
+    if localresultfile is None and error_msg is None and attempt_must_stop():
+        # runtask stopped the attempt and its remote command. The task stays unfinished with no
+        # retry wait, and the next task runner starts it again; see open_attempts.
+        logfunc("The attempt stopped because the task runner stops. The next task runner starts the task again.")
+        return
 
     if not task_exists(taskid=task.id):  # task was cancelled
         logfunc("Task was cancelled during execution (no longer in database)")
@@ -1434,9 +2005,9 @@ def remove_tasks_of_inactive_users(logfunc=log_general, heartbeat: t.Callable[[]
     The account stays in the database, and without this function its tasks stay in the queue.
     The queue order gives no position to a task of an inactive account, and thus the task runner
     does not start it (forcephot.queue.calculate_queue_positions). This function deletes those
-    tasks. The row of a task in a slot goes also. Its slot process keeps the slot until the end
-    of the attempt. It then finds no row, as for a task that its user deleted, and it removes
-    its result file.
+    tasks. The row of a task in a slot goes also. Its slot process finds no row in a maximum of
+    CANCEL_CHECK_SECONDS, as for a task that its user deleted. It then stops the remote command
+    and removes the result files.
 
     The finished tasks of the account stay. The other sweeps of the maintenance remove them at
     their usual age.
@@ -1518,6 +2089,53 @@ def do_maintenance(heartbeat: t.Callable[[], None] | None = None):
     removed = taskqueue.remove_old_usage_records()
     logfunc(f"Removed {removed} usage records that are older than {taskqueue.USAGE_RETENTION_DAYS} days")
 
+    # after the sweeps, because a sweep can delete the last unfinished task of a batch
+    batches = send_pending_batch_emails(logfunc=logfunc, heartbeat=heartbeat)
+    logfunc(f"Sent the email of {batches} batches whose last unfinished task went before it finished")
+
+    if heartbeat is not None:
+        heartbeat()
+    remove_old_remote_files(logfunc)
+
+
+# The minimum time between two log lines of one repeated error of the main loop; see RepeatedErrorLog.
+REPEATED_ERROR_LOG_SECONDS: float = 60.0
+
+
+class RepeatedErrorLog:
+    """Write the error of one step of the main loop to the log, a maximum of one time in each interval.
+
+    During an outage of the database, the same step fails on each pass of the main loop, which is
+    two times each second. The first error goes to the log at once. The next error goes to the log
+    after the interval, with the number of errors that the log did not show.
+    """
+
+    def __init__(
+        self,
+        logfunc: t.Callable[[str], None],
+        interval: float = REPEATED_ERROR_LOG_SECONDS,
+        clock: t.Callable[[], float] = time.perf_counter,
+    ) -> None:
+        """Write to logfunc, a maximum of one time in each interval of seconds of the clock."""
+        self.logfunc = logfunc
+        self.interval = interval
+        self.clock = clock
+        self.lastlog: float | None = None
+        self.notlogged = 0
+
+    def __call__(self, msg: str) -> None:
+        """Write the message to the log, or count it if the last log line is more recent than the interval."""
+        now = self.clock()
+        if self.lastlog is not None and (now - self.lastlog) < self.interval:
+            self.notlogged += 1
+            return
+
+        if self.notlogged:
+            msg += f" ({self.notlogged} errors since the last log line)"
+        self.logfunc(msg)
+        self.lastlog = now
+        self.notlogged = 0
+
 
 def main() -> None:
     """Run queued tasks and clean up on old tasks."""
@@ -1525,8 +2143,7 @@ def main() -> None:
 
     runnerstatus.LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-    def logfunc(x):
-        log_general(x)
+    logfunc = log_general
 
     logfunc("Starting forcedphot task runner...")
     mp.set_start_method("spawn")
@@ -1560,10 +2177,22 @@ def main() -> None:
     dispatch_waits_since: float | None = None
     printedwaiting = False
 
+    # An error of the database must not go out of main(). The interpreter then waits for each slot
+    # process, for up to TASK_MAXTIME_SECONDS, and no task starts in that time. The loop does not
+    # stop the slots, because a stop signal makes each slot stop its remote command.
+    status_error_log = RepeatedErrorLog(logfunc)
+    dispatch_error_log = RepeatedErrorLog(logfunc)
+
     def refresh_status(maintenance: bool = False) -> None:
-        """Write the status snapshot now, and reset the interval that would have written it."""
+        """Write the status snapshot now, and reset the interval that would have written it.
+
+        After an error of the database, the next write is after the interval, and not on the next pass.
+        """
         nonlocal last_statustime
-        write_status(procs_taskids=procs_taskids, numslots=numslots, maintenance=maintenance)
+        try:
+            write_status(procs_taskids=procs_taskids, numslots=numslots, maintenance=maintenance)
+        except (DatabaseError, InterfaceError) as ex:
+            status_error_log(f"ERROR: could not write the status file: {ex}")
         last_statustime = time.perf_counter()
 
     def maintenance_heartbeat() -> None:
@@ -1581,6 +2210,10 @@ def main() -> None:
         # to be empty, wait longer between polls; the interval drops back as soon as work appears,
         # so the latency to pick up a new task is unchanged whenever the server is actually busy.
         time.sleep(IDLE_POLL_INTERVAL_SECONDS if printedwaiting else POLL_INTERVAL_SECONDS)
+
+        # Before the first query of the pass. After a restart of the database, the queries below
+        # otherwise raise on each pass, and the first one outside a try block stops main().
+        replace_lost_connection()
 
         if (time.perf_counter() - last_maintenancetime) > 60 * 60:  # once per hour
             last_maintenancetime = time.perf_counter()
@@ -1620,7 +2253,7 @@ def main() -> None:
                 if dispatch_waits_since is None:
                     dispatch_waits_since = time.perf_counter()
 
-                numslotsfree = sum(1 if p is None else 0 for p in procs)
+                numslotsfree = procs.count(None)
                 logfunc(f"slot {slotid} is now free. {numslotsfree} of {numslots} slots are available")
 
         # Renumbering belongs here rather than in the submitting request: this loop is the only
@@ -1693,26 +2326,32 @@ def main() -> None:
             logfunc("WARNING: the queue positions are old, and the task runner starts tasks with them")
             dispatch_waits_since = None
 
-        slotid = procs.index(None) if None in procs else -1
-
-        if slotid < 0:
+        if None not in procs:
             # every slot is busy, so there is nothing to dispatch and no reason to look at the queue
             continue
+        slotid = procs.index(None)
 
-        # one query rather than a count() followed by a first(): the count was only used for a log
-        # line, and is fetched below only when a task is actually dispatched
-        task = next_task(procs_taskids.values(), procs_userids.values())
+        # The slot stays free after an error of the database, and the next pass tries again.
+        try:
+            # one query rather than a count() followed by a first(): the count was only used for a log
+            # line, and is fetched below only when a task is actually dispatched
+            task = next_task(procs_taskids.values(), procs_userids.values())
 
-        if task is None:
-            # nothing runnable. That is either an empty queue or a queue holding only tasks that
-            # are in the slots or have no position yet, and only the former should slow the polling
-            if not printedwaiting and not queuedtasks.exists():
-                logfunc("Waiting for tasks...")
-                printedwaiting = True
+            if task is None:
+                # nothing runnable. That is either an empty queue or a queue holding only tasks that
+                # are in the slots or have no position yet, and only the former should slow the polling
+                if not printedwaiting and not queuedtasks.exists():
+                    logfunc("Waiting for tasks...")
+                    printedwaiting = True
+                continue
+
+            queuedcount = queuedtasks.count()
+        except (DatabaseError, InterfaceError) as ex:
+            dispatch_error_log(f"ERROR: could not read the queue: {ex}")
             continue
 
         printedwaiting = False
-        logfunc(f"Unfinished tasks in queue: {queuedtasks.count()}")
+        logfunc(f"Unfinished tasks in queue: {queuedcount}")
         logfunc(f"Running task {task.id} in slot {slotid}")
         # Caught, for the reason the renumbering above is: an exception here leaves main(), and
         # the interpreter then waits for every running worker before the supervisor can start
