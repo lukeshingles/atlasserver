@@ -29,9 +29,19 @@ TERMINATE_GRACE_SECONDS: t.Final = 5.0
 PLOT_PROCESS_CONTEXT: t.Final = multiprocessing.get_context("spawn")
 
 
-# Three numbers, and only the last one with a decimal point. astrocalc takes each character that is not
-# a digit as a separator, also the decimal point. Thus it reads "12:30.5" as 12 h 30 min 5 s.
-SEXAGESIMAL_PATTERN: t.Final = re.compile(r"\s*[+-]?\d+[^\d.]+\d+[^\d.]+\d+(\.\d*)?[^\d.]*")
+# astrocalc takes each character that is not a digit as a separator, also a decimal point and a sign.
+# Thus it reads "12:30.5" as 12 h 30 min 5 s, and "5 -23 30" as +5 deg 23 min 30 s. The second text comes
+# from the line "187,5 -23 30", which has a decimal comma. This pattern permits only two forms:
+#
+# - Three numbers, and only the last one with a decimal point. A separator has no sign, or it is one
+#   hyphen, as in "12-34-56".
+# - Three numbers with dots between them, as in "05.12.34.5". The minutes and the seconds have two
+#   digits, because "12.34.5" can also be 12 h 34.5 min.
+_SEPARATOR = r"(?:[^\d.+\-\u2012\u2013\u2212]+|-)"
+SEXAGESIMAL_PATTERN: t.Final = re.compile(
+    rf"\s*[+-]?(?:\d+{_SEPARATOR}\d+{_SEPARATOR}\d+(?:\.\d*)?[^\d.]*"
+    r"|\d{1,2}\.[0-5]\d\.[0-5]\d(?:\.\d*)?\s*)"
+)
 
 
 def read_coordinate(value: t.Any, name: str, fromsexagesimal: t.Callable[[str], float]) -> float:

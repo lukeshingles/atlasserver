@@ -82,11 +82,18 @@ gets its packages from PyPI and keeps them in its cache. A script that fails on 
 result file, and the task runner then starts the task again without a limit. The slot logs in
 `atlasserver/taskrunner/logs/` show the error from sc01 in the lines with `atlas STDERR:`.
 
-A remote command that ends with exit code 124 or more gives no result, and the task gets a new
-attempt. These codes are for a command that reached its time limit, that did not start, or that a
-signal stopped. A different exit code that is not zero is only in the slot log, and the task runner
-uses the result file. The task runner also removes each line that is not photometry from a result
-file, and it writes the lines to the slot log.
+An attempt has a time limit of 4 hours (`TASK_MAXTIME_SECONDS` in `atlasserver/taskrunner/main.py`).
+A task that reaches this limit finishes with an error message and with no result. It gets no new
+attempt, because a new attempt needs the same time.
+
+The program of a task is the forced photometry or the image stack. If this program ends with an exit
+code from 125 to 192, the task runner uses no result and starts a new attempt. These codes are for a
+program that did not start or that a signal stopped. For a different code that is not zero, the task
+runner uses the result files. The slot log shows each code of this program that is not zero.
+
+The task runner also removes each diagnostic line from a result file. The slot log shows these lines.
+If a line has photometry that is not readable, the task finishes with an error message, because the
+light curve is not complete.
 
 Install the new scripts on sc01 when you deploy a task runner that starts them in a new way. An
 old task runner cannot start a new script. A new task runner starts an old script with no packages.
@@ -122,17 +129,20 @@ A task that fails with no result starts again without a limit. It waits before e
 30 seconds after the end of the first failed attempt, and two times longer after each next
 failure, to a maximum of 10 minutes (`RETRY_WAIT_SECONDS` and `RETRY_WAIT_MAX_SECONDS`). Thus a
 task that always fails does not keep a slot. A failed attempt adds its real run time to the usage
-of its user, as each attempt does, and it adds no other cost.
+of its user, as each attempt does, and it adds no other cost. When the maintenance deletes an old
+task, it also deletes an image request of that task that did not finish in 31 days
+(`IMAGEREQUEST_MAX_AGE_DAYS`).
 
 The task runner can stop while tasks are in the slots. The next task runner records the usage of
 those attempts when it starts, and their tasks start again with no wait. For a task that is not
 finished, the record has the run time to the last write of the status file, which is a maximum of
 15 seconds before the stop.
 
-The commands `atlastaskrunner stop` and `atlastaskrunner restart` ask the task runner to stop, and
-then wait for it for a maximum of 180 seconds (`STOP_WAIT_SECONDS` in
-`atlasserver/atlastaskrunner.py`). If the task runner does not stop in that time, `restart` starts
-no new task runner and gives an error. Two task runners at one time can start the same task.
+The commands `atlastaskrunner stop` and `atlastaskrunner restart` ask the task runner to stop. They
+then wait for a maximum of 180 seconds (`STOP_WAIT_SECONDS` in `atlasserver/atlastaskrunner.py`).
+After that time, they close the tmux session and wait for a maximum of 10 seconds more
+(`CLOSE_WAIT_SECONDS`). If the task runner still runs, `restart` starts no new task runner and gives
+an error. Two task runners at one time can start the same task.
 
 A slot that gets a stop signal, or whose task runner stopped, first stops the remote command of
 its task on sc01. The kill of the local `ssh` alone does not stop that command, because the

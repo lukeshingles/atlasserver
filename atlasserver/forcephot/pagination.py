@@ -94,9 +94,9 @@ class TaskPagination(CursorPagination):
         results = list(queryset[offset : offset + self.page_size + 1])
         self.page = list(results[: self.page_size])
 
-        # Count the tasks displayed before this page. The offset is zero for each cursor with a
-        # position that this class makes. It is not zero for the last page from the end, and for a
-        # cursor of an earlier release: a forward cursor skips offset rows after the boundary, a
+        # Count the tasks displayed before this page. The offset is zero for most cursors with a
+        # position. It is not zero for a page from the end, for the next link of that page, and for a
+        # cursor of an earlier release. A forward cursor skips offset rows after the boundary. A
         # reverse cursor skips offset rows back from the boundary.
 
         # the extra count below is only needed once a cursor carries a position; the common case

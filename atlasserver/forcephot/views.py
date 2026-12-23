@@ -325,8 +325,8 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
     # not an OR in the first one: an OR across the join to the parent can stop MariaDB from using
     # an index, and each poll then reads the whole table.
     childtasks = Task.objects.filter(parent_task__user_id=user_id).exclude(user_id=user_id).aggregate(*aggregates)
-    # The other direction: an image request of this user shows a link to its parent, and the link
-    # goes when the owner of the parent deletes it.
+    # The other direction: an image request of this user shows a link to its parent. The link goes
+    # when the owner of the parent deletes it.
     parenttasks = Task.objects.filter(imagerequest__user_id=user_id).exclude(user_id=user_id).aggregate(*aggregates)
 
     return entity_tag(
@@ -655,9 +655,9 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
                 data={"name": "Task Queue", "allow_stack_rock": stack_requests_allowed({"request": request})},
             )
 
-        # answer a conditional request before paginating: an unchanged page then costs one
-        # aggregate instead of a count, a page fetch, a prefetch and a full serialisation.
-        # one aggregate for the entity-tag and the serializer both
+        # Answer a conditional request before the pagination. An unchanged page then costs four
+        # aggregates. A full answer also needs a count, a page fetch, a prefetch, and a full
+        # serialisation. The entity tag and the serializer both use this first aggregate.
         queueoffset = Task.min_queuepos_relative()
         headers: dict[str, str] = {}
         if has_entity_tag(request):
@@ -2052,9 +2052,10 @@ def resend_verification(request):
     )
 
 
-@login_required
-# the form posts the current password; Django's error reports then hide it
+# The form posts the current password, and Django's error reports then hide it. This decorator is the
+# first, because login_required reads the database.
 @sensitive_post_parameters("password")
+@login_required
 def change_email(request):
     status = 200
 
@@ -2522,9 +2523,9 @@ def resultplotdatajs(request, taskid):
         strjs += read_plotscript(plotscript)
 
     # only set the header when there is one: Django stringifies whatever it is given, so passing the
-    # DEBUG-mode None sent the literal header "ETag: None". An empty answer has no tag. Its cause can
-    # go with no change of the task, for example a file that the server could not read for a moment,
-    # and a 304 would then keep the empty plot in the browser.
+    # DEBUG-mode None sent the literal header "ETag: None". An empty answer has no tag, because its
+    # cause can go with no change of the task. An example is a file that the server could not read
+    # for a moment. A 304 would then keep the empty plot in the browser.
     headers: dict[str, str] = {"ETag": etag} if etag is not None and strjs else {}
 
     return HttpResponse(strjs, content_type="text/javascript", headers=headers)
@@ -2542,7 +2543,7 @@ def pdfplot_render_slot() -> Generator[bool]:
     yield False
 
 
-def _pdfplot_unavailable(retryafter: int = 30) -> HttpResponse:
+def _pdfplot_unavailable() -> HttpResponse:
     """Tell the client the plot is not ready yet, rather than that it does not exist.
 
     A 404 here would be wrong twice over: the task and its data do exist, and a browser (or the
@@ -2551,8 +2552,31 @@ def _pdfplot_unavailable(retryafter: int = 30) -> HttpResponse:
     return HttpResponse(
         "The PDF plot for this task is still being generated. Please try again shortly.",
         status=503,
-        headers={"Retry-After": str(retryafter)},
+        headers={"Retry-After": "30"},
     )
+
+
+def _pdfplot_paused(retrytime: float) -> HttpResponse:
+    """Tell the client that the last render did not complete, and that a new one can start at `retrytime`.
+
+    A 404 is wrong here too: the cause is usually not the data file, and a later render can succeed.
+    """
+    return HttpResponse(
+        "The server could not complete the PDF plot for this task. Please try again in a few minutes.",
+        status=503,
+        headers={"Retry-After": str(max(1, math.ceil(retrytime - time.time())))},
+    )
+
+
+def _pause_pdfplot(taskid: int) -> HttpResponse:
+    """Permit no new render of this plot for PDF_PLOT_DIED_SECONDS, and return the answer that says so.
+
+    The record of the failure is the time.time() of the next permitted render. The record of a render
+    that ended with no file is True; see _render_pdfplot.
+    """
+    retrytime = time.time() + PDF_PLOT_DIED_SECONDS
+    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), retrytime, timeout=PDF_PLOT_DIED_SECONDS)
+    return _pdfplot_paused(retrytime)
 
 
 def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpResponse | None:
@@ -2586,8 +2610,9 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
                     # A signal or an error ended the child, and the file can be a part of a PDF.
                     # The cause is usually not the data file, so the record of the failure is short.
                     logger.warning("PDF plot generation for task %d died before it completed", taskid)
-                    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), True, timeout=PDF_PLOT_DIED_SECONDS)
-                elif completed and renderpath.is_file() and renderpath.stat().st_size > 0:
+                    return _pause_pdfplot(taskid)
+
+                if completed and renderpath.is_file() and renderpath.stat().st_size > 0:
                     # The lock on the row orders this rename with Task.delete, remove_old_tasks and
                     # the delete of an account: each of them locks the row before it removes the
                     # files. Thus a task that goes during the render gets no PDF after its files went.
@@ -2606,8 +2631,7 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
                 logger.warning("PDF plot generation for task %d exceeded its time limit and was killed", taskid)
                 # A second render of the same file usually takes the same time. Without this record,
                 # each anonymous request holds a worker for the whole time limit.
-                caches["taskderived"].set(pdfplot_failed_cachekey(taskid), True, timeout=PDF_PLOT_DIED_SECONDS)
-                return _pdfplot_unavailable(PDF_PLOT_DIED_SECONDS)
+                return _pause_pdfplot(taskid)
 
     return None
 
@@ -2629,14 +2653,12 @@ def taskpdfplot(request, taskid):
         #
         # Only a forced photometry task has a light curve to render. The data file of a stack
         # request is the output of the stack script, and the plotter makes no PDF of it.
-        if (
-            not pdfpath.is_file()
-            and item.request_type == Task.RequestType.FP
-            and not item.error_msg
-            and not caches["taskderived"].get(pdfplot_failed_cachekey(taskid))
-            and (refusal := _render_pdfplot(taskid, resultfilepath, pdfpath)) is not None
-        ):
-            return refusal
+        if not pdfpath.is_file() and item.request_type == Task.RequestType.FP and not item.error_msg:
+            failure = caches["taskderived"].get(pdfplot_failed_cachekey(taskid))
+            if isinstance(failure, float):
+                return _pdfplot_paused(failure)
+            if not failure and (refusal := _render_pdfplot(taskid, resultfilepath, pdfpath)) is not None:
+                return refusal
 
         if pdfpath.is_file():
             # a delete of the task can remove the file after the check

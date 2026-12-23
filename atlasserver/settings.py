@@ -425,9 +425,8 @@ _SMTP_MAILER: dict[str, Any] = {
 MAILERS = {
     # the callers catch the error of this mailer, for example to refuse a registration with no email
     "default": _SMTP_MAILER,
-    # The error reports of the mail_admins handler. An error of the mail server must not go out of
-    # the handler: each middleware layer reports it as a new server error, and each report waits for
-    # the mail server again.
+    # The error reports of the mail_admins handler. ErrorMailHandler lets no error out. With this
+    # option, an error of the mail server also writes no traceback to the log of Apache.
     "admins": {**_SMTP_MAILER, "OPTIONS": {**_SMTP_MAILER["OPTIONS"], "fail_silently": True}},
 }
 
@@ -436,6 +435,8 @@ DEFAULT_FROM_EMAIL = os.environ.get("ATLASSERVER_EMAIL_HOST_USER")
 
 GEOIP_PATH = Path(__file__).parent
 
+
+DEFAULT_EXCEPTION_REPORTER_FILTER = "atlasserver.errorreports.PostedSecretsFilter"
 
 LOGGING = {
     "version": 1,
@@ -474,8 +475,10 @@ LOGGING = {
             "level": "ERROR",
             "filters": ["require_debug_false"],
             # Django logs a 404 at WARNING, so this handler at ERROR sends no mail for one
-            "class": "django.utils.log.AdminEmailHandler",
-            "include_html": True,
+            "class": "atlasserver.errorreports.ErrorMailHandler",
+            # The HTML part shows the local variables of each frame. These can be a password, an API
+            # token or a session key. The text part has the traceback and no local variables.
+            "include_html": False,
             "using": "admins",
         },
         "file": {

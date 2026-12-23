@@ -659,6 +659,7 @@ class Task(models.Model):
             # The instance can be older than the start of the attempt or the finish. A task that
             # finished after the read of the instance is archived below, as each finished task.
             openattempt: tuple[bool, dt.datetime | None] | None = None
+            locked: tuple[bool, dt.datetime | None, dt.datetime | None] | None = None
             if self.pk is not None:
                 locked = (
                     Task.objects.select_for_update()
@@ -679,8 +680,11 @@ class Task(models.Model):
             # website
             if self.finished():
                 self.is_archived = True
-                # only the one column changed, so there is no reason to rewrite every other one
-                self.save(update_fields=["is_archived", "task_modified_datetime"])
+                # There is no row if the maintenance deleted it before the lock. The task is then
+                # gone, as the caller wants, and a save raises an error.
+                if locked is not None:
+                    # only the one column changed, so there is no reason to rewrite every other one
+                    self.save(update_fields=["is_archived", "task_modified_datetime"])
                 self.forget_derived_cache()
             else:
                 # The marker of the attempt goes with the row. A task runner that is stopped
@@ -726,9 +730,10 @@ class UsageDay(models.Model):
     from these rows; see forcephot.queue.calculate_queue_positions. The task runner adds to the
     row of the day at the end of each attempt (forcephot.queue.charge_usage).
 
-    A table of its own, and not a sum of the rows of Task, for two reasons. A row of Task goes
-    away: a user can delete a task that waits or runs, and the maintenance of the task runner
-    deletes old rows, the rows of API tasks first. And a row of Task holds only the last attempt.
+    A table of its own, and not a sum of the rows of Task, for two reasons. The first reason is that
+    a row of Task goes away. A user can delete a task that waits or runs. The maintenance of the
+    task runner deletes old rows, the rows of API tasks first. The second reason is that a row of
+    Task holds only the last attempt.
     A sum of the rows of Task is thus too low for the users with the most tasks.
 
     One row for each day, and not one row for each attempt: the queue order reads all the rows at

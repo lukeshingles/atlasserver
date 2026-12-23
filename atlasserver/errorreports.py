@@ -1,0 +1,56 @@
+"""The error reports that Django sends to the administrators.
+
+settings.py names these classes. The logging configuration loads this module before the apps, so
+it must import no model.
+"""
+
+import typing as t
+from typing import override
+
+from django.utils.log import AdminEmailHandler
+from django.views.debug import SafeExceptionReporterFilter
+
+if t.TYPE_CHECKING:
+    import logging
+
+    from django.http import HttpRequest
+
+
+class PostedSecretsFilter(SafeExceptionReporterFilter):
+    """Django's filter, which also hides each posted field with a secret name, e.g. a password.
+
+    sensitive_post_parameters marks the request when the decorated view starts. A database error can
+    occur before that, for example when the admin site reads the user.
+    """
+
+    @override
+    def get_post_parameters(self, request: HttpRequest | None) -> dict[str, t.Any]:
+        parameters = super().get_post_parameters(request)
+        return {name: self.cleanse_setting(name, value) for name, value in parameters.items()}
+
+
+def encodable(text: str) -> str:
+    """Return the text with an escape sequence for each lone surrogate, which UTF-8 cannot encode."""
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+class ErrorMailHandler(AdminEmailHandler):
+    """Django's handler for the error mails, but no error goes out of it.
+
+    Each middleware layer reports an error of the handler as a new server error, and each report
+    makes one more error mail. One request can then hold a worker for many seconds.
+    """
+
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except Exception:  # noqa: BLE001 (see the docstring of the class)
+            self.handleError(record)
+
+    @override
+    def send_mail(self, subject: t.Any, message: t.Any, *args: t.Any, **kwargs: t.Any) -> None:
+        # a request can contain a lone surrogate, and the report shows the values of the request
+        if html_message := kwargs.get("html_message"):
+            kwargs["html_message"] = encodable(html_message)
+        super().send_mail(encodable(str(subject)), encodable(str(message)), *args, **kwargs)

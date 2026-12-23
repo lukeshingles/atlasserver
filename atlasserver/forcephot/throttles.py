@@ -220,8 +220,9 @@ class ThrottledBasicAuthentication(BasicAuthentication):
 
         return "Token"
 
-    # The decorator with no names hides each local variable of the function, and of each function that
-    # it calls, from the error mails. The password goes through many of them with different names.
+    # The decorator with no names hides the local variables from an error report. This includes the
+    # functions below this one, until the next function that has the decorator. ModelBackend.authenticate
+    # has its own. The error mails contain no local variables; see LOGGING in settings.
     @override
     @sensitive_variables()
     def authenticate(self, request: Request) -> t.Any:

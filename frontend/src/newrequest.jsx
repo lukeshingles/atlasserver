@@ -50,6 +50,15 @@ const STORED_FIELDS = {
 };
 
 /*
+ * The fields that describe one thing together. A successful submission forgets all fields of a group
+ * or none of them; see resetForm.
+ */
+const LINKED_FIELDS = [
+    ['enable_propermotion', 'radec_epoch_year', 'propermotion_ra', 'propermotion_dec'],
+    ['mjd_min', 'mjd_max'],
+];
+
+/*
  * Every one of the three below is guarded, because localStorage throws rather than answering when
  * a browser is set to refuse site data. These values are a convenience: a visitor who has turned
  * it off gets the defaults on every visit, which is a working form. An exception is not -- the
@@ -146,11 +155,14 @@ export function NewRequest({ allow_stack_rock, fetchData }) {
     React.useEffect(() => { latestvalues.current = values; }, [values]);
 
     // The fields stay enabled during a request. A value that the user changed after the submission
-    // belongs to the next request, so it stays.
+    // belongs to the next request, so it stays. The fields that are linked to it stay too: without
+    // its checkbox, a new proper motion would be hidden, and the request would leave it out.
     function resetForm(submitted) {
+        const changed = (name) => latestvalues.current[name] !== submitted[name];
+        const linked = (name) => LINKED_FIELDS.find((names) => names.includes(name)) ?? [name];
         const cleared = {};
         for (const [name, field] of Object.entries(STORED_FIELDS)) {
-            if (field.clearedOnSubmit && latestvalues.current[name] === submitted[name]) {
+            if (field.clearedOnSubmit && !linked(name).some(changed)) {
                 forgetValue(name);
                 cleared[name] = storedValue(name);
             }

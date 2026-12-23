@@ -72,8 +72,8 @@ SUPERVISOR_SCRIPT = "supervise_atlastaskrunner.sh"
 # The Python script that the supervisor starts. Its slot processes are its child processes.
 RUNNER_SCRIPT = "main.py"
 
-# How long stop() waits for the task runner. A slot first stops its remote command on sc01, which
-# can take more than one minute if sc01 replies slowly; see REMOTE_STOP_TIMEOUT_SECONDS and
+# How long stop() waits for the task runner. A slot first stops its remote command on sc01. This can
+# take more than one minute if sc01 replies slowly. See REMOTE_STOP_TIMEOUT_SECONDS and
 # SSH_MASTER_CONNECT_SECONDS in taskrunner/main.py.
 STOP_WAIT_SECONDS: float = 180.0
 
@@ -129,8 +129,8 @@ def session_pids() -> list[int]:
 def running_supervisor() -> psutil.Process | None:
     """Return the process of the supervisor, or None if it does not run.
 
-    The pid file has the id of the process. If there is no such file, for example because the system
-    removed the old files in /tmp, the supervisor is a process of the tmux session.
+    The pid file has the id of the process. The system can remove the old files in /tmp. Without the
+    pid file, the supervisor is a process of the tmux session.
     """
     pid = read_pidfile(TASKRUNNER_PIDFILE) if TASKRUNNER_PIDFILE.is_file() else None
     candidates: list[int] = [] if pid is None else [pid]
@@ -163,17 +163,24 @@ def wait_for_end(processes: list[psutil.Process], seconds: float) -> bool:
 
 
 def interrupt_runner(supervisor: psutil.Process) -> bool:
-    """Send SIGINT to the task runner and its slots, and wait. Return whether the supervisor ended.
+    """Send the stop signals to the task runner, and wait. Return whether the supervisor ended.
 
-    The signal goes to the processes and not through the keys of tmux. In the copy mode of tmux,
-    the key C-c ends the copy mode, and no process gets a signal. The supervisor ends after the
-    task runner ends.
+    The signals go to the processes and not through the keys of tmux. In the copy mode of tmux,
+    the key C-c ends the copy mode, and no process gets a signal.
+
+    The supervisor gets SIGTERM first. bash runs the trap of the supervisor after the current
+    main.py ends, and thus no new main.py starts. Without this signal, the supervisor starts
+    main.py again after each exit code that is not zero. That is the exit code of a main.py that
+    crashes, and also of a main.py that gets SIGINT before it has its signal handler.
     """
+    with contextlib.suppress(psutil.Error):
+        supervisor.terminate()
+
     signalled: set[psutil.Process] = set()
     deadline = time.monotonic() + STOP_WAIT_SECONDS
     while time.monotonic() < deadline:
-        # The list is read again on each pass: a slot can start just before the task runner gets
-        # its signal, and the supervisor can start the task runner again after a crash.
+        # Read the list again on each pass. A slot can start just before the task runner gets its
+        # signal.
         for process in runner_processes(supervisor):
             if process not in signalled:
                 signalled.add(process)
