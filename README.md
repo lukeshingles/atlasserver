@@ -82,6 +82,12 @@ gets its packages from PyPI and keeps them in its cache. A script that fails on 
 result file, and the task runner then starts the task again without a limit. The slot logs in
 `atlasserver/taskrunner/logs/` show the error from sc01 in the lines with `atlas STDERR:`.
 
+A remote command that ends with exit code 124 or more gives no result, and the task gets a new
+attempt. These codes are for a command that reached its time limit, that did not start, or that a
+signal stopped. A different exit code that is not zero is only in the slot log, and the task runner
+uses the result file. The task runner also removes each line that is not photometry from a result
+file, and it writes the lines to the slot log.
+
 Install the new scripts on sc01 when you deploy a task runner that starts them in a new way. An
 old task runner cannot start a new script. A new task runner starts an old script with no packages.
 
@@ -122,6 +128,11 @@ The task runner can stop while tasks are in the slots. The next task runner reco
 those attempts when it starts, and their tasks start again with no wait. For a task that is not
 finished, the record has the run time to the last write of the status file, which is a maximum of
 15 seconds before the stop.
+
+The commands `atlastaskrunner stop` and `atlastaskrunner restart` ask the task runner to stop, and
+then wait for it for a maximum of 180 seconds (`STOP_WAIT_SECONDS` in
+`atlasserver/atlastaskrunner.py`). If the task runner does not stop in that time, `restart` starts
+no new task runner and gives an error. Two task runners at one time can start the same task.
 
 A slot that gets a stop signal, or whose task runner stopped, first stops the remote command of
 its task on sc01. The kill of the local `ssh` alone does not stop that command, because the

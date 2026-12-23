@@ -351,6 +351,15 @@ describe('TaskPage', () => {
         assert.deepEqual(row(4), ['task', 'finished', 'errored']);
     });
 
+    test('the time since the start is not negative', async () => {
+        // the clock of the browser can be behind the clock of the server
+        const { container } = await renderPage([
+            task(1, { starttimestamp: new Date(Date.now() + 60000).toISOString() }),
+        ]);
+
+        assert.match(container.querySelector('#task-1').textContent, /started 0 seconds ago/);
+    });
+
     test('a running task gets an indeterminate bar rather than a made-up percentage', async () => {
         const { container } = await renderPage([task(1, { starttimestamp: '2026-01-01T00:01:00Z' })]);
 

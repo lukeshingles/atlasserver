@@ -8,7 +8,9 @@ machine that has no MySQL server running. Tests default to an in-memory SQLite d
 sets ATLASSERVER_TEST_DB=mysql so that the suite still runs against the engine used in production.
 """
 
+import atexit
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -68,8 +70,21 @@ CACHES = {
     for name, config in _PRODUCTION_CACHES.items()
 }
 
-# a directory of this run alone, so that a lock left by an earlier run cannot refuse a render here
-LOCKS_DIR = Path(tempfile.mkdtemp(prefix="atlasserver-test-locks-"))
+# The files of this run. Each run has its own directory, and thus a lock of an earlier run cannot
+# refuse a render here.
+_TEST_FILES_DIR = Path(tempfile.mkdtemp(prefix="atlasserver-test-"))
+atexit.register(shutil.rmtree, _TEST_FILES_DIR, ignore_errors=True)
+
+LOCKS_DIR = _TEST_FILES_DIR / "locks"
+LOCKS_DIR.mkdir()
+
+# The task ids of the test database start at 1. A test that deletes a task also deletes the result
+# files with its id, so the directories of the checkout must not be in use here. A test that needs
+# a file of the repository gets its path from BASE_DIR.
+STATIC_ROOT = _TEST_FILES_DIR / "static"
+RESULTS_DIR = STATIC_ROOT / "results"
+RESULTS_DIR.mkdir(parents=True)
+TASK_INPUTS_DIR = _TEST_FILES_DIR / "taskinputs"
 
 # MAILERS is deliberately not overridden here: Django's test runner already swaps every mailer's
 # backend for locmem, so result emails land in django.core.mail.outbox rather than being sent.

@@ -1,15 +1,22 @@
+import logging
+import typing as t
 from typing import override
 
 from django import forms
 from django.contrib.auth import get_user_model
 from django.contrib.auth.forms import PasswordChangeForm
+from django.contrib.auth.forms import PasswordResetForm
 from django.contrib.auth.forms import UserCreationForm
 from django.contrib.auth.models import User
+from django.core.mail import EmailMultiAlternatives
+from django.template import loader
 from django.utils.translation import gettext_lazy as _
 
 from atlasserver.forcephot.throttles import ACCOUNT_GUESS_LIMIT_MESSAGE
 from atlasserver.forcephot.throttles import account_password_failures_exceeded
 from atlasserver.forcephot.throttles import note_account_password_failure
+
+logger = logging.getLogger(__name__)
 
 
 def unverified_accounts_at(email: str):
@@ -178,6 +185,39 @@ class RegistrationForm(UserCreationForm[User]):
             "password1",
             "password2",
         )
+
+
+class ReportingPasswordResetForm(PasswordResetForm):
+    """Django's form for a password reset, which also tells the view that a mail failed.
+
+    Django's send_mail records an error in the log and returns nothing. The view needs the result,
+    because a failed mail must not use the send permit of the address.
+    """
+
+    send_failed = False
+
+    @override
+    def send_mail(
+        self,
+        subject_template_name: str,
+        email_template_name: str,
+        context: dict[str, t.Any],
+        from_email: str | None,
+        to_email: str,
+        html_email_template_name: str | None = None,
+    ) -> None:
+        # the subject of a mail must not contain a line end
+        subject = "".join(loader.render_to_string(subject_template_name, context).splitlines())
+        body = loader.render_to_string(email_template_name, context)
+        message = EmailMultiAlternatives(subject, body, from_email, [to_email])
+        if html_email_template_name is not None:
+            message.attach_alternative(loader.render_to_string(html_email_template_name, context), "text/html")
+
+        try:
+            message.send()
+        except Exception:
+            self.send_failed = True
+            logger.exception("Could not send a password reset email to user %s", context["user"].pk)
 
 
 class ThrottledPasswordChangeForm(PasswordChangeForm):

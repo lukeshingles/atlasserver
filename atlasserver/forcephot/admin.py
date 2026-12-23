@@ -15,6 +15,8 @@ from django.contrib.admin.widgets import AutocompleteSelectMultiple
 # find no User and no Group.
 from django.contrib.auth.admin import GroupAdmin
 from django.contrib.auth.admin import UserAdmin
+from django.contrib.auth.forms import AdminPasswordChangeForm
+from django.contrib.auth.forms import UserChangeForm
 from django.contrib.auth.models import Group
 from django.contrib.auth.models import User
 from django.db.models import Case
@@ -35,8 +37,10 @@ from django.utils import formats
 from django.utils import timezone
 from django.utils.html import format_html
 from django.utils.html import format_html_join
+from rest_framework.authtoken.models import Token
 
 import atlasserver.forcephot.models
+from atlasserver.forcephot.forms import email_is_taken
 from atlasserver.forcephot.misc import country_code_to_name
 from atlasserver.forcephot.misc import country_region_to_name
 from atlasserver.forcephot.models import Task
@@ -263,9 +267,44 @@ def readonly_table(headers: t.Sequence[str], rows: t.Any) -> str:
     )
 
 
+class PasswordChangeForm(AdminPasswordChangeForm[User]):
+    """The admin form for the password of a user. It deletes the API token if the password is disabled.
+
+    An administrator disables the password to stop the use of an account, and the token has no
+    expiry. The signal delete_token_on_password_change deletes the token for a new password.
+    """
+
+    @override
+    def save(self, commit: bool = True) -> t.Any:
+        user = super().save(commit=commit)
+        if commit and not self.cleaned_data["set_usable_password"]:
+            Token.objects.filter(user=user).delete()
+        return user
+
+
+# pyrefly: ignore [implicit-any-type-argument]
+# UserChangeForm has no __class_getitem__ at runtime
+class UserEmailForm(UserChangeForm):
+    """The admin form of a user. It refuses the email address of a different account.
+
+    The database has a unique index on the address, which Django does not know. Without this check,
+    the save raises an error and the page answers 500.
+    """
+
+    def clean_email(self) -> str:
+        email = self.cleaned_data["email"]
+        # an account with no address, and an account from before the index, can keep its value
+        if email and "email" in self.changed_data and email_is_taken(email, exclude_user=self.instance):
+            msg = "An account with that email address already exists."
+            raise forms.ValidationError(msg, code="email_taken")
+        return email
+
+
 # pyrefly: ignore [implicit-any-type-argument]
 # see CustomAdmin: UserAdmin has no __class_getitem__ at runtime either
 class GroupUserAdmin(UserAdmin):
+    form = UserEmailForm
+    change_password_form = PasswordChangeForm
     action_form = GroupActionForm
     actions = ["add_to_group"]
     # The page of a user shows the values of these functions, and has no form field for them.

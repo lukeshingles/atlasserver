@@ -141,13 +141,21 @@ export function NewRequest({ allow_stack_rock, fetchData }) {
     const mjd_min_isoformat = mjdCaption(values.mjd_min, '(leave blank to fetch earliest)');
     const mjd_max_isoformat = mjdCaption(values.mjd_max, '(leave blank to fetch latest)');
 
-    function resetForm() {
+    // the values of the last render, for the code that runs when the answer to a request arrives
+    const latestvalues = React.useRef(values);
+    React.useEffect(() => { latestvalues.current = values; }, [values]);
+
+    // The fields stay enabled during a request. A value that the user changed after the submission
+    // belongs to the next request, so it stays.
+    function resetForm(submitted) {
+        const cleared = {};
         for (const [name, field] of Object.entries(STORED_FIELDS)) {
-            if (field.clearedOnSubmit) {
+            if (field.clearedOnSubmit && latestvalues.current[name] === submitted[name]) {
                 forgetValue(name);
+                cleared[name] = storedValue(name);
             }
         }
-        setValues(defaultFormValues());
+        setValues((previous) => ({ ...previous, ...cleared }));
     }
 
     async function submit() {
@@ -187,7 +195,7 @@ export function NewRequest({ allow_stack_rock, fetchData }) {
                 if (response.status == 201) {
                     console.log("New task: successful creation", response.status);
                     setErrors({});
-                    resetForm();
+                    resetForm(values);
                     response.json().then(data => {
                         data.forEach((task) => {
                             console.log('Created new task', task.id);
@@ -210,7 +218,9 @@ export function NewRequest({ allow_stack_rock, fetchData }) {
                 }
                 else {
                     console.log("New task: Error on submission: ", response.status);
-                    setHttperror('Request failed (HTTP ' + response.status + '). You may need to log in again.');
+                    const loginrefused = response.status == 401 || response.status == 403;
+                    setHttperror('Request failed (HTTP ' + response.status + '). '
+                        + (loginrefused ? 'You may need to log in again.' : 'Try again later.'));
                 };
             })
             .catch(error => {

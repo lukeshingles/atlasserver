@@ -488,7 +488,9 @@ class ForcePhotTaskSerializer(serializers.ModelSerializer[Task]):
         if mpc_name:  # it's an MPC object name
             if not ra_missing or not dec_missing:
                 raise serializers.ValidationError({"mpc_name": "mpc_name was given but RA and Dec were not empty."})
-            if request_type == "SSOSTACK" and ("propermotion_ra" in attrs or "propermotion_dec" in attrs):
+            # the values and not the names of the fields: a client can send each field, with null in it,
+            # and the runner also takes 0 as no proper motion
+            if request_type == "SSOSTACK" and (attrs.get("propermotion_ra") or attrs.get("propermotion_dec")):
                 msg = "Proper motion cannot be used for SSO image stack requests."
                 raise serializers.ValidationError(msg)
         elif request_type == "SSOSTACK":

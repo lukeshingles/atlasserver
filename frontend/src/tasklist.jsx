@@ -377,8 +377,9 @@ const TaskPlot = React.memo(function TaskPlot({ taskid, taskurl }) {
 function useTimeElapsed(taskdata) {
     const running = taskdata.starttimestamp != null && taskdata.finishtimestamp == null;
 
+    // not below zero: the clock of the browser can be behind the clock of the server
     const secondsSinceStart = () =>
-        ((new Date().getTime() - new Date(taskdata.starttimestamp).getTime()) / 1000.).toFixed(0);
+        Math.max(0, (new Date().getTime() - new Date(taskdata.starttimestamp).getTime()) / 1000.).toFixed(0);
 
     const [timeelapsed, setTimeelapsed] = React.useState(() => (running ? secondsSinceStart() : -1));
 

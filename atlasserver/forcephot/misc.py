@@ -1,4 +1,6 @@
+import contextlib
 import multiprocessing
+import re
 import typing as t
 from pathlib import Path
 
@@ -12,8 +14,10 @@ if t.TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
 # How long a forked PDF render may run before it is killed. Generous: a large result file
-# legitimately takes a while, and the point is to bound a hang, not to police slow plots.
-PDF_PLOT_TIMEOUT_SECONDS: t.Final = 120.0
+# legitimately takes a while, and the point is to bound a hang, not to police slow plots. With the
+# grace below, the total must stay under 60 seconds. mod_wsgi-express stops a worker process that
+# has a request of that age, and the view then records nothing about the render.
+PDF_PLOT_TIMEOUT_SECONDS: t.Final = 45.0
 
 # grace between SIGTERM and SIGKILL for that process
 TERMINATE_GRACE_SECONDS: t.Final = 5.0
@@ -23,6 +27,33 @@ TERMINATE_GRACE_SECONDS: t.Final = 5.0
 # import machinery. Costs nothing, since matplotlib is deferred into the worker and so was never
 # in the parent to inherit.
 PLOT_PROCESS_CONTEXT: t.Final = multiprocessing.get_context("spawn")
+
+
+# Three numbers, and only the last one with a decimal point. astrocalc takes each character that is not
+# a digit as a separator, also the decimal point. Thus it reads "12:30.5" as 12 h 30 min 5 s.
+SEXAGESIMAL_PATTERN: t.Final = re.compile(r"\s*[+-]?\d+[^\d.]+\d+[^\d.]+\d+(\.\d*)?[^\d.]*")
+
+
+def read_coordinate(value: t.Any, name: str, fromsexagesimal: t.Callable[[str], float]) -> float:
+    """Return a right ascension or a declination in degrees. Raise ValueError for a value with no such form.
+
+    The message does not contain the value, because a response cannot encode each string of a JSON
+    body. The caller checks the range of the result.
+    """
+    try:
+        # astrocalc also reads a decimal value, but it refuses a declination of exactly 90 or -90
+        return float(value)
+    except TypeError, ValueError, OverflowError:
+        pass
+
+    if isinstance(value, str) and SEXAGESIMAL_PATTERN.fullmatch(value):
+        # astrocalc raises OSError for input that it cannot parse
+        with contextlib.suppress(OSError, IndexError):
+            return fromsexagesimal(value)
+
+    form = "hh:mm:ss.s" if name == "RA" else "dd:mm:ss.s"
+    msg = f"Could not read the {name}. Write it in decimal degrees or as {form}."
+    raise ValueError(msg)
 
 
 def splitradeclist(data, context=None):
@@ -56,12 +87,16 @@ def splitradeclist(data, context=None):
     # RA 0 and Dec 0 are valid, so test for "not given" rather than falsiness
     if data.get("ra") not in (None, "") and data.get("dec") not in (None, ""):
         newrow = data.copy()
-        try:
-            newrow["ra"] = converter.ra_sexegesimal_to_decimal(ra=newrow["ra"])
-            newrow["dec"] = converter.dec_sexegesimal_to_decimal(dec=newrow["dec"])
-        except (OSError, IndexError) as err:
-            # astrocalc raises IOError for input that it cannot parse
-            raise serializers.ValidationError({"ra": f"Could not parse RA/Dec: {err}"}) from err
+        for field, name, fromsexagesimal in (
+            ("ra", "RA", converter.ra_sexegesimal_to_decimal),
+            ("dec", "Dec", converter.dec_sexegesimal_to_decimal),
+        ):
+            try:
+                newrow[field] = read_coordinate(newrow[field], name, fromsexagesimal)
+            except ValueError as err:
+                raise serializers.ValidationError({field: str(err)}) from err
+        ForcePhotTaskSerializer.validate_ra(newrow["ra"])
+        ForcePhotTaskSerializer.validate_dec(newrow["dec"])
         del newrow["radeclist"]
         datalist.append(newrow)
 
@@ -120,8 +155,8 @@ def splitradeclist(data, context=None):
                 )
             try:
                 newrow = data.copy()
-                newrow["ra"] = converter.ra_sexegesimal_to_decimal(ra=row[0])
-                newrow["dec"] = converter.dec_sexegesimal_to_decimal(dec=row[1])
+                newrow["ra"] = read_coordinate(row[0], "RA", converter.ra_sexegesimal_to_decimal)
+                newrow["dec"] = read_coordinate(row[1], "Dec", converter.dec_sexegesimal_to_decimal)
                 newrow["radeclist"] = [""]
                 ForcePhotTaskSerializer.validate_ra(newrow["ra"], prefix=f"Error on line {index}: ", field="radeclist")
                 ForcePhotTaskSerializer.validate_dec(
@@ -131,7 +166,7 @@ def splitradeclist(data, context=None):
                 serializer.is_valid(raise_exception=True)
                 datalist.append(newrow)
 
-            except (OSError, IndexError) as err:
+            except ValueError as err:
                 raise serializers.ValidationError({"radeclist": f"Error on line {index}: {err}"}) from err
 
     if not datalist:
@@ -149,7 +184,7 @@ def resultplotdatajs_cachekey(taskid: int) -> str:
     payload, and the cache timeout is long enough (30 days) that they would otherwise be served
     for weeks after a deployment; bumping the suffix makes them be ignored immediately.
     """
-    return f"task{taskid}_resultplotdatajs_v3"
+    return f"task{taskid}_resultplotdatajs_v4"
 
 
 def pdfplot_failed_cachekey(taskid: int) -> str:

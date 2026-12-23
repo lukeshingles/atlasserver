@@ -85,6 +85,9 @@
           {# origin_only_referrer guards. #}
           {% if request.resolver_match.url_name == "verify_email" or request.resolver_match.url_name == "email_change_confirm" %}
           <li class="nav-item"><a class="nav-link" href="{% url 'login' %}">Log in</a></li>
+          {% elif request.resolver_match.url_name == "login" %}
+          {# The login page keeps the destination that it has. LoginView checked the value of next. #}
+          <li class="nav-item"><a class="nav-link" href="{% url 'login' %}{% if next %}?next={{ next|urlencode }}{% endif %}">Log in</a></li>
           {% else %}
           <li class="nav-item"><a class="nav-link" href="{% url 'login' %}?next={{ request.get_full_path|urlencode }}">Log in</a></li>
           {% endif %}

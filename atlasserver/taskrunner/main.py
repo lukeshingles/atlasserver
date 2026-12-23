@@ -14,9 +14,11 @@ import shutil
 import smtplib
 import stat
 import subprocess
+import threading
 import time
 import typing as t
 import uuid
+from functools import partial
 from pathlib import Path
 from signal import SIGHUP
 from signal import SIGINT
@@ -97,9 +99,14 @@ RSYNC_RETRY_WAIT_SECONDS: float = 10.0
 # The exit codes of rsync for a failed ssh session: 255 from ssh, and 12 for a closed connection.
 RSYNC_CONNECTION_FAILED_CODES: frozenset[int] = frozenset({12, 255})
 
-# The exit code of rsync for a remote file that is not there, e.g. the image of a task with no
-# observations. The checks of the result after the copies find a missing result file.
-RSYNC_ABSENT_FILE_CODE: int = 23
+# The exit code of rsync for a transfer that is not complete. Many errors give this code, e.g. a
+# remote file that is not there, a remote file that is not readable, and a full local disk.
+RSYNC_PARTIAL_TRANSFER_CODE: int = 23
+
+# The code that run_rsync gives in place of RSYNC_PARTIAL_TRANSFER_CODE for a remote file that is
+# not there, e.g. the image of a task with no observations. It is not an exit code of rsync. The
+# checks of the result after the copies find a missing result file.
+RSYNC_ABSENT_FILE_CODE: int = -23
 
 # the directory of the control sockets, relative to the home directory. ssh fails if the path of
 # a socket is longer than about 100 characters, so the names are short.
@@ -115,11 +122,23 @@ RESULT_REQUIRED_COLUMNS: tuple[str, ...] = ("MJD", "uJy")
 # how often a running task asks the database whether it has been cancelled
 CANCEL_CHECK_SECONDS: float = 15.0
 
+# How long a slot that has a result tries to record it while the database gives errors, and the
+# wait between two tries; see with_database_retries. Without a record, the task runs again in full.
+DATABASE_RETRY_SECONDS: float = 900.0
+DATABASE_RETRY_WAIT_SECONDS: float = 5.0
+
 # How long the ssh command that stops a remote command can take; see stop_remote_job.
 REMOTE_STOP_TIMEOUT_SECONDS: float = 60.0
 
 # The text that the stop command of stop_remote_job prints when it stops a remote command.
 STOP_MARKER: t.Final = "atlasserver-stopped"
+
+# The lowest exit code that shows that the command of a task did not complete. timeout gives 124 at
+# the time limit. The codes from 125 are for a command that did not start, or that a signal stopped.
+REMOTE_COMMAND_FAILED_CODE: int = 124
+
+# The text that the remote shell prints to stderr after such an exit code; see fail_if_incomplete.
+REMOTE_FAILED_MARKER: t.Final = "atlasserver-command-failed"
 
 # The directory on sc01 that holds the files of the tasks.
 REMOTE_RESULT_DIR: t.Final = "~/atlasserver/results"
@@ -142,6 +161,9 @@ connection_failed = False
 # queue has been seen to be empty, so that an idle server is not querying twice a second all night.
 POLL_INTERVAL_SECONDS: float = 0.5
 IDLE_POLL_INTERVAL_SECONDS: float = 5.0
+
+# The enhanced status code of Gmail for a mail account that is over its daily sending limit.
+SENDING_LIMIT_STATUS: t.Final = "5.4.5"
 
 # how many tasks the maintenance sweep loads, cleans up and writes back at a time
 MAINTENANCE_BATCH_SIZE: int = 500
@@ -170,6 +192,14 @@ def log_general(msg: str, suffix: str = "") -> None:
         with contextlib.suppress(OSError):
             print(line, flush=True)
 
+    # A full disk also gives an OSError. The error handlers of the main loop and of a slot write
+    # to the log, so an error of the log must not go to them. The lines that fail are lost.
+    with contextlib.suppress(OSError):
+        write_log_file(line, suffix, dtnow)
+
+
+def write_log_file(line: str, suffix: str, dtnow: dt.datetime) -> None:
+    """Add the line to the latest log file with this suffix. Archive the file first if it is from an earlier day."""
     logfile_latest = Path(runnerstatus.LOG_DIR, f"fprunnerlog_latest{suffix}.txt")
 
     # archive the latest log when its last write was on an earlier UTC day. The check is
@@ -352,7 +382,8 @@ def run_rsync(
 ) -> int | None:
     """Run an rsync command, logging its output. Return the exit code, or None if it timed out.
 
-    rsync starts ssh with `sshoptions`; see ssh_options.
+    The result for a source file that does not exist is RSYNC_ABSENT_FILE_CODE. rsync starts ssh
+    with `sshoptions`; see ssh_options.
     """
     if sshoptions:
         copycommand = [copycommand[0], "-e", " ".join(["ssh", *sshoptions]), *copycommand[1:]]
@@ -386,7 +417,18 @@ def run_rsync(
     if result.returncode != 0:
         logfunc(f"ERROR: rsync exited with code {result.returncode}")
 
+    if result.returncode == RSYNC_PARTIAL_TRANSFER_CODE and rsync_source_is_absent(result.stderr or ""):
+        return RSYNC_ABSENT_FILE_CODE
+
     return result.returncode
+
+
+def rsync_source_is_absent(stderr: str) -> bool:
+    """Return whether the messages of rsync say that the source file does not exist.
+
+    The sender reports such a file as: link_stat "<path>" failed: No such file or directory (2)
+    """
+    return any("link_stat" in line and "No such file or directory" in line for line in stderr.splitlines())
 
 
 def replace_lost_connection() -> None:
@@ -624,8 +666,45 @@ def remote_result_filename(task) -> str | None:
     return None if suffix is None else jobfilename(task.id, suffix)
 
 
-def build_fp_command(task, remoteresultfile: Path) -> str:
-    """Return the remote shell command for a forced photometry task."""
+def limited(command: str) -> str:
+    """Return the remote shell command with a low priority and the time limit of an attempt."""
+    return f"nice -n 19 timeout {TASK_MAXTIME_SECONDS:.1f}s {command}"
+
+
+def keep_exit_code(command: str, codefile: Path) -> str:
+    """Return a group command that runs the command and writes its exit code to the remote file codefile.
+
+    The exit code of a pipe is the code of its last command. The commands of the tasks write their
+    output to a pipe, and thus the shell does not give their codes; see fail_if_incomplete.
+    """
+    return f"{{ {command}; echo $? > {codefile}; }}"
+
+
+def fail_if_incomplete(codefile: Path, cleanup: str = "") -> str:
+    """Return the shell commands that end the remote command if the command of keep_exit_code did not complete.
+
+    The output of a command that did not complete can have only some of its rows. The remote shell
+    then prints REMOTE_FAILED_MARKER to stderr, runs `cleanup`, and ends. runtask finds the marker,
+    and the task gets a new attempt. An empty codefile, e.g. on a full disk, has the same effect.
+
+    An exit code from 1 to 123 is from the script itself. The scripts are not in this repository,
+    and their codes have no description here. Thus such a code only goes to stderr, which the log
+    of the slot shows. If a script gives such a code for a target with no data, a new attempt for
+    that code starts again without a limit.
+    """
+    return (
+        f"code=$(cat {codefile}); rm -f {codefile}; "
+        'if [ "$code" != 0 ]; then echo "The command of the task ended with exit code $code" >&2; fi; '
+        f'if [ "${{code:-{REMOTE_COMMAND_FAILED_CODE}}}" -ge {REMOTE_COMMAND_FAILED_CODE} ]; '
+        f"then echo {REMOTE_FAILED_MARKER} >&2; {cleanup}exit 1; fi; "
+    )
+
+
+def build_fp_command(task, remoteresultfile: Path, codefile: Path) -> str:
+    """Return the remote shell command for a forced photometry task.
+
+    `codefile` is the remote file for the exit code of the photometry; see keep_exit_code.
+    """
     # falsy exactly when there is no MPC target: task_mpc_name_not_blank keeps whitespace out of
     # the column, so this needs no normalising of its own
     if task.mpc_name:
@@ -658,16 +737,23 @@ def build_fp_command(task, remoteresultfile: Path) -> str:
     if task.user_id in settings.TEST_USERS:
         atlascommand += " tdo=1"
 
+    atlascommand = keep_exit_code(limited(atlascommand), codefile)
     atlascommand += " | sort -n"
     atlascommand += f" | tee {remoteresultfile}; "
+    atlascommand += fail_if_incomplete(codefile)
     atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimage.py {remoteresultfile}"
     atlascommand += " red" if task.use_reduced else " diff"
 
     return atlascommand
 
 
-def build_ssostack_command(task, remoteresultfile: Path, remotedatafile: Path, remotetaskdir: Path) -> str:
-    """Return the remote shell command for a solar system object image stack task."""
+def build_ssostack_command(
+    task, remoteresultfile: Path, remotedatafile: Path, remotetaskdir: Path, codefile: Path
+) -> str:
+    """Return the remote shell command for a solar system object image stack task.
+
+    `codefile` is the remote file for the exit code of the stack script; see keep_exit_code.
+    """
     atlascommand = f"/atlas/bin/stack_rock.sh '{task.mpc_name}'"
     # stack_rock.sh accepts only whole MJDs. The range rounds outward, and thus it contains each
     # day of the requested range.
@@ -679,7 +765,9 @@ def build_ssostack_command(task, remoteresultfile: Path, remotedatafile: Path, r
     # escaped quotes end up as literal characters and the site list is split into five arguments.
     if task.user_id in settings.TEST_USERS:
         atlascommand += " sites='hko mlo chl sth tdo'"
+    atlascommand = keep_exit_code(limited(atlascommand), codefile)
     atlascommand += f" | tee {remotedatafile}; "
+    atlascommand += fail_if_incomplete(codefile, cleanup=f"rm -rf {remotetaskdir}; ")
     atlascommand += f" mv {remotetaskdir}/*.fits {remoteresultfile}; "
     atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimage_ssostack.py {remoteresultfile}; "
     atlascommand += f" rm -rf {remotetaskdir}"
@@ -687,8 +775,25 @@ def build_ssostack_command(task, remoteresultfile: Path, remotedatafile: Path, r
     return atlascommand
 
 
-def result_file_problem(localresultfile: Path) -> str | None:
-    """Return why a forced photometry result file holds no usable data, or None if it does.
+def is_photometry_row(line: str, columns: t.Sequence[str]) -> bool:
+    """Return whether the line has a value for each column, and a number in each of RESULT_REQUIRED_COLUMNS."""
+    fields = line.split()
+    if len(fields) != len(columns):
+        return False
+    try:
+        for required in RESULT_REQUIRED_COLUMNS:
+            float(fields[columns.index(required)])
+    except ValueError:
+        return False
+    return True
+
+
+def clean_result_file(localresultfile: Path, logfunc: t.Callable[[t.Any], None]) -> str | None:
+    """Remove the lines that are not photometry from a result file. Return why it holds no usable data, or None.
+
+    The remote host can mix a diagnostic line into the output. The plot, the image script and the
+    programs of the users read each line as a row. The log of the slot shows the lines that go. If
+    no row stays, the file does not change, and the result is the error message of the task.
 
     A plain read rather than pandas: this runs once per task in a process spawned for that task,
     and importing pandas there cost each of them a quarter of a second and eighty megabytes.
@@ -698,28 +803,38 @@ def result_file_problem(localresultfile: Path) -> str | None:
     ]
     # One line or fewer is the normal result for a target with no measurements: a header alone, or
     # one message line from the remote script. The task finishes with this message and no retry.
-    datarows = lines[1:]
-    if not datarows:
+    if len(lines) <= 1:
         return "No data returned"
 
-    # the header names the columns. The plot and the result page read MJD and uJy, so a header
-    # without them is diagnostic text from the remote host, not photometry.
-    columns = lines[0].lstrip("#").split()
-    if any(required not in columns for required in RESULT_REQUIRED_COLUMNS):
+    # The header names the columns. `sort -n` puts it before the rows, but a diagnostic line can come
+    # before it. The plot and the result page read MJD and uJy, so a file with no header that has
+    # them is diagnostic text from the remote host, not photometry.
+    headerindex = next(
+        (index for index, line in enumerate(lines) if set(RESULT_REQUIRED_COLUMNS) <= set(line.lstrip("#").split())),
+        None,
+    )
+    if headerindex is None:
         return "Could not parse the result file"
 
-    # a row with a different field count from the header, or with text where MJD or uJy must be,
-    # is a diagnostic line mixed into the output
-    requiredindices = [columns.index(required) for required in RESULT_REQUIRED_COLUMNS]
-    for row in datarows:
-        fields = row.split()
-        if len(fields) != len(columns):
-            return "Could not parse the result file"
-        try:
-            for index in requiredindices:
-                float(fields[index])
-        except ValueError:
-            return "Could not parse the result file"
+    header = lines[headerindex]
+    columns = header.lstrip("#").split()
+
+    rows: list[str] = []
+    removed: list[str] = []
+    for line in lines[:headerindex] + lines[headerindex + 1 :]:
+        (rows if is_photometry_row(line, columns) else removed).append(line)
+
+    if not rows:
+        return "Could not parse the result file"
+
+    if removed:
+        logfunc(f"WARNING: removed {len(removed)} lines that are not photometry from {localresultfile.name}:")
+        for line in removed[:10]:
+            logfunc(f"  {line[:200]}")
+        # a reader of the file must not find a part of it
+        cleanfile = localresultfile.with_name(f".{localresultfile.name}.clean")
+        cleanfile.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+        cleanfile.replace(localresultfile)
 
     return None
 
@@ -860,12 +975,13 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
     token = uuid.uuid4().hex
     pidfile = remote_pidfile(task.id, token)
     stopfile = remote_stopfile(task.id, token)
+    # The trap removes the pid file at each exit of the remote shell; see also fail_if_incomplete.
+    codefile = Path(remoteresultdir, jobfilename(task.id, f".{token}.code"))
     atlascommand = (
-        f"echo $$ > {pidfile}; if [ -e {stopfile} ]; then rm -f {pidfile} {stopfile}; exit 143; fi; "
-        f"nice -n 19 timeout {TASK_MAXTIME_SECONDS:.1f}s "
+        f"echo $$ > {pidfile}; trap 'rm -f {pidfile}' EXIT; if [ -e {stopfile} ]; then rm -f {stopfile}; exit 143; fi; "
     )
     if task.request_type == "FP":
-        atlascommand += build_fp_command(task, remoteresultfile=remoteresultfile)
+        atlascommand += build_fp_command(task, remoteresultfile=remoteresultfile, codefile=codefile)
 
     elif task.request_type == "IMGZIP":
         # This task's own copy of the parent's data file, made when the request was created. A
@@ -891,7 +1007,7 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
             # instead of burning a remote run that is certain to fail
             return None, None
 
-        atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimages.py {remotedatafile}"
+        atlascommand += limited(f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimages.py {remotedatafile}")
         atlascommand += " red" if task.use_reduced else " diff"
 
     elif task.request_type == "SSOSTACK":
@@ -900,10 +1016,12 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
             remoteresultfile=remoteresultfile,
             remotedatafile=remotedatafile,
             remotetaskdir=remotetaskdir,
+            codefile=codefile,
         )
 
-    # the exit status of the command of the task, and not of the removal of the pid file
-    atlascommand = f"{atlascommand.rstrip().rstrip(';')}; status=$?; rm -f {pidfile}; exit $status"
+    # The exit is a command of its own. Without it, a shell can replace itself with the last
+    # command, and then the trap does not run.
+    atlascommand = f"{atlascommand.rstrip().rstrip(';')}; status=$?; exit $status"
 
     # The stop connection opens again now: after the upload of an IMGZIP task, which can take a
     # long time, and before the remote command. Then SSH_STOP_CONTROL_PERSIST starts at the launch. For
@@ -1009,9 +1127,20 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
         for line in stderr.split("\n"):
             logfunc(f"{REMOTE_SERVER} STDERR: {line}")
 
-    if not task_exists(taskid=task.id):  # check if the task was cancelled
+    try:
+        cancelled = not task_exists(taskid=task.id)
+    except (DatabaseError, InterfaceError) as ex:
+        # The result is complete, so the slot collects it. do_task makes this check again, with
+        # more tries.
+        logfunc(f"ERROR: could not check if the task exists: {ex}")
+    if cancelled:
         # the remote command ended, and nothing collects its files
         stop_remote_job(task.id, token, slotid, logfunc, delete_files=True)
+        return None, None
+
+    if REMOTE_FAILED_MARKER in (stderr or ""):
+        # The remote files can have only a part of the result. The next attempt writes them again.
+        logfunc("ERROR: the command of the task did not complete on sc01, so the task will be retried")
         return None, None
 
     # Move the files of the task from sc01: pairs of the remote file and its local path. The
@@ -1050,7 +1179,7 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
         # task failed somehow
         return None, None
 
-    if task.request_type == "FP" and (problem := result_file_problem(localresultfile)):
+    if task.request_type == "FP" and (problem := clean_result_file(localresultfile, logfunc)):
         logfunc(f"ERROR: {problem}")
         return localresultfile, problem
 
@@ -1150,7 +1279,20 @@ def notify_finished(task, logfunc) -> None:
 
     Both are best-effort and neither may raise: the task is already marked finished by the time
     this runs, and an exception here would kill the worker before it could move on.
+
+    The slot process read the task and its user at the start of the attempt. The user can change
+    the callback URL or the email address during the attempt. Thus this function reads them again.
     """
+    try:
+        current = Task.objects.select_related("user").filter(pk=task.pk).first()
+    except (DatabaseError, InterfaceError) as ex:
+        logfunc(f"ERROR: could not read the callback URL and the email address again: {ex}")
+        current = None
+    if current is not None:
+        task.callback_url = current.callback_url
+        task.send_email = current.send_email
+        task.user = current.user
+
     if task.callback_url:
         try:
             send_task_callback(task=task, logfunc=logfunc)
@@ -1159,6 +1301,12 @@ def notify_finished(task, logfunc) -> None:
             logfunc(f"ERROR: unexpected failure sending callback for task {task.id}: {ex}")
 
     send_email_if_needed(task=task, logfunc=logfunc)
+
+
+def is_daily_limit_reply(message: bytes | str) -> bool:
+    """Return whether the reply of the mail server has the status of a sending limit, which ends in one day."""
+    text = message.decode("utf-8", errors="replace") if isinstance(message, bytes) else message
+    return SENDING_LIMIT_STATUS in text
 
 
 def email_refusal_is_permanent(ex: Exception) -> bool:
@@ -1172,16 +1320,23 @@ def email_refusal_is_permanent(ex: Exception) -> bool:
     - no connection, a time limit, or a closed connection;
     - a temporary reply (a 4xx code);
     - an attachment that went before the attachment step;
+    - the daily limit of the mail account, for which Gmail replies "550 5.4.5";
     - an error of the configuration of this server: a refused login or a refused sender address.
     """
     if isinstance(ex, smtplib.SMTPRecipientsRefused):
+        if any(is_daily_limit_reply(message) for _code, message in ex.recipients.values()):
+            return False
         codes = [code for code, _message in ex.recipients.values()]
         return bool(codes) and all(500 <= code < 600 for code in codes)
 
     if isinstance(ex, (smtplib.SMTPAuthenticationError, smtplib.SMTPSenderRefused)):
         return False
 
-    return isinstance(ex, smtplib.SMTPResponseException) and 500 <= ex.smtp_code < 600
+    return (
+        isinstance(ex, smtplib.SMTPResponseException)
+        and 500 <= ex.smtp_code < 600
+        and not is_daily_limit_reply(ex.smtp_error)
+    )
 
 
 def send_email_if_needed(task, logfunc) -> bool:
@@ -1202,7 +1357,8 @@ def send_email_if_needed(task, logfunc) -> bool:
         return False
 
     # if we find an unfinished task in the same batch, hold off sending the email.
-    # same batch here is defined as being queued by the same user with identical timestamps
+    # same batch here is defined as being queued by the same user with identical timestamps. An API
+    # task gets no email, so it is in no batch.
     batchtasks_unfinished = 0
     batchtaskcount = 0
 
@@ -1210,7 +1366,7 @@ def send_email_if_needed(task, logfunc) -> bool:
     localresultfilelist = []
     # Not the archived tasks: their user deleted them, and the email must not show them. An archived
     # task is always finished, because a delete removes the row of an unfinished task.
-    batchtasks = Task.live().filter(user_id=task.user_id, send_email=True, timestamp=task.timestamp)
+    batchtasks = Task.live().filter(user_id=task.user_id, send_email=True, from_api=False, timestamp=task.timestamp)
     batchtaskids = []
 
     for batchtask in batchtasks:
@@ -1319,6 +1475,7 @@ def send_pending_batch_emails(logfunc=log_general, heartbeat: t.Callable[[], Non
         user_id=models.OuterRef("user_id"),
         timestamp=models.OuterRef("timestamp"),
         send_email=True,
+        from_api=False,
         finishtimestamp__isnull=True,
     )
     candidates = (
@@ -1733,8 +1890,9 @@ def run_slot(task, slotid: int, endedwall: t.Any = None) -> None:
     The main loop recorded the start; see start_in_slot. The time of the end goes to the main
     loop through the shared double, also when the attempt stops with an exception; see SlotClock.
     """
-    # SIGINT and SIGHUP come from `atlastaskrunner stop` and `restart`, to each process of the
-    # session of the task runner. A slot that ends at once leaves its remote command running.
+    # `atlastaskrunner stop` and `restart` send SIGINT to the main process and to each slot
+    # process. SIGHUP comes at the end of the tmux session, for example when an operator closes it.
+    # A slot that ends at once leaves its remote command running.
     for stopsignal in (SIGHUP, SIGINT, SIGTERM):
         signal(stopsignal, request_stop)
 
@@ -1760,6 +1918,27 @@ def pause_after_connection_failure(sleep: t.Callable[[float], None] = time.sleep
     deadline = time.perf_counter() + SSH_FAILURE_PAUSE_SECONDS
     while time.perf_counter() < deadline and not attempt_must_stop():
         sleep(1.0)
+
+
+def with_database_retries[T](action: t.Callable[[], T], logfunc: t.Callable[[t.Any], None]) -> T:
+    """Return the result of the action, and try it again after an error of the database.
+
+    A slot calls this at the end of an attempt. An error that goes out of the slot process there
+    discards the result, and the task runs again in full. After DATABASE_RETRY_SECONDS, or when the
+    slot must stop, the error goes to the caller.
+    """
+    deadline = time.perf_counter() + DATABASE_RETRY_SECONDS
+    while True:
+        # the new try needs a new connection if the database closed this one
+        replace_lost_connection()
+        try:
+            return action()
+        except (DatabaseError, InterfaceError) as ex:
+            if time.perf_counter() >= deadline or attempt_must_stop():
+                logfunc(f"ERROR: could not record the end of the task: {ex}. The task will be retried.")
+                raise
+            logfunc(f"ERROR: the database gave an error: {ex}. The slot tries again.")
+        time.sleep(DATABASE_RETRY_WAIT_SECONDS)
 
 
 def do_task(task, slotid: int) -> None:
@@ -1800,7 +1979,7 @@ def do_task(task, slotid: int) -> None:
         logfunc("The attempt stopped because the task runner stops. The next task runner starts the task again.")
         return
 
-    if not task_exists(taskid=task.id):  # task was cancelled
+    if not with_database_retries(lambda: task_exists(taskid=task.id), logfunc):  # task was cancelled
         logfunc("Task was cancelled during execution (no longer in database)")
 
         # in case a result file was created, delete it
@@ -1811,7 +1990,7 @@ def do_task(task, slotid: int) -> None:
         def finish(error_msg: str | None) -> None:
             # the task is marked finished before the email is sent, so that a mail failure can
             # never leave the task looking unfinished and get it re-run
-            if mark_finished(task=task, error_msg=error_msg):
+            if with_database_retries(lambda: mark_finished(task=task, error_msg=error_msg), logfunc):
                 notify_finished(task=task, logfunc=logfunc)
             else:
                 # The row went between the check above and the write of the finish: its user
@@ -1853,13 +2032,19 @@ def remove_old_tasks(
 ) -> None:
     """Remove old tasks matching given criteria, optionally deleting their result files.
 
+    A hard delete of a task also deletes its image requests, by cascade. Thus a hard delete leaves
+    out a task with an image request that is not archived. The image request can wait, run, or have
+    a result that its user did not get yet. The task goes in a later sweep, after the image request
+    goes.
+
+    A task whose files cannot be deleted stays, with a line in the log. The next sweep tries again.
+
     `heartbeat` is called after every batch so that a long sweep does not look like a dead runner
     to whatever is watching the status file.
     """
-    now = dt.datetime.now(dt.UTC)
     filteropts: dict[str, t.Any] = {
         "finishtimestamp__isnull": False,
-        "finishtimestamp__lt": now - dt.timedelta(days=days_ago),
+        "finishtimestamp__lt": dt.datetime.now(dt.UTC) - dt.timedelta(days=days_ago),
     }
 
     if request_type is not None:
@@ -1883,6 +2068,8 @@ def remove_old_tasks(
         strfromapi = "API " if from_api else "web"
 
     matchingtasks = Task.objects.all().filter(**filteropts)
+    if harddeleterecord:
+        matchingtasks = matchingtasks.exclude(models.Exists(Task.live().filter(parent_task_id=models.OuterRef("pk"))))
 
     taskcount = matchingtasks.count()
 
@@ -1906,8 +2093,10 @@ def remove_old_tasks(
         #
         # No offset is needed: processing a task removes it from this queryset, because it is
         # either deleted or marked archived (and the non-archived case filters on is_archived
-        # above). The pass limit is a safety net so that a write which somehow left a row matching
-        # could not spin here forever.
+        # above). A task that must stay goes into `kept`, and the next passes leave it out. The
+        # pass limit is a safety net so that a write which somehow left a row matching could not
+        # spin here forever.
+        kept: set[int] = set()
         maxpasses = taskcount // MAINTENANCE_BATCH_SIZE + 2
         for _ in range(maxpasses):
             # One transaction per batch, with the batch's rows locked before their children are
@@ -1916,7 +2105,7 @@ def remove_old_tasks(
             # or is refused, because the parent has gone. A batch costs a fixed number of queries
             # whatever its size: the children come from one prefetch.
             with transaction.atomic():
-                tasks = list(matchingtasks.select_related("parent_task")[:MAINTENANCE_BATCH_SIZE])
+                tasks = list(matchingtasks.exclude(id__in=kept).select_related("parent_task")[:MAINTENANCE_BATCH_SIZE])
                 if not tasks:
                     break
 
@@ -1924,39 +2113,67 @@ def remove_old_tasks(
                 list(Task.objects.select_for_update().filter(id__in=taskids).values_list("id", flat=True))
                 prefetch_related_objects(tasks, Task.prefetch_imagerequests())
 
+                batch = tasks
                 if harddeleterecord:
                     # Everything this batch removes: the rows it selected, and the image requests
                     # the delete cascades to, whose files the collector's bulk SQL would never
                     # reclaim. Read under the lock; the children the batch did not select are the
                     # ones still needing their files reclaimed.
-                    childids = set(Task.objects.filter(parent_task_id__in=taskids).values_list("id", flat=True))
-                    going = childids | taskids
-                    cascaded = list(Task.objects.filter(id__in=childids - taskids))
-                    batch = tasks + cascaded
-                else:
-                    going = taskids
-                    batch = tasks
+                    children = list(Task.objects.filter(parent_task_id__in=taskids))
+                    # a request that a user made after the select of the batch and before the lock
+                    haslivechild = {
+                        child.parent_task_id
+                        for child in children
+                        if child.parent_task_id is not None and not child.is_archived
+                    }
+                    kept |= haslivechild
+                    taskids -= haslivechild
+                    batch = [task for task in tasks if task.id in taskids]
+                    batch += [
+                        child for child in children if child.parent_task_id in taskids and child.id not in taskids
+                    ]
+                    # The image requests go first. If the files of one of them stay, its row must
+                    # stay, and thus also the row of its parent.
+                    batch.sort(key=lambda task: task.parent_task_id is None)
 
+                # the batch is named, because every row in it is still live until the write below
+                going = {task.id for task in batch}
+                removed: list[Task] = []
                 for index, task in enumerate(batch):
-                    # the batch is named, because every row in it is still live until the write below
-                    task.delete_result_files(going=going)
                     # inside the batch as well as after it: 500 tasks times several filesystem
                     # operations each can alone outlast the staleness window on a slow results
                     # mount. The heartbeat rate-limits itself, so calling it often costs almost
                     # nothing.
                     if heartbeat is not None and index % 50 == 49:
                         heartbeat()
+                    if task.id not in going:
+                        continue
+                    try:
+                        task.delete_result_files(going=going)
+                    except OSError as ex:
+                        logfunc(f"  ERROR: could not delete the files of task {task.id}, so the task stays: {ex}")
+                        staying = {task.id}
+                        if harddeleterecord and task.parent_task_id is not None:
+                            staying.add(task.parent_task_id)
+                        kept |= staying
+                        going -= staying
+                    else:
+                        removed.append(task)
 
                 if harddeleterecord:
                     # one statement for the parents and their image requests alike; the rows are
                     # about to go, so there is no point marking them archived first
                     Task.objects.filter(id__in=going).delete()
                 else:
-                    Task.objects.filter(id__in=taskids).update(is_archived=True, task_modified_datetime=now)
+                    # The time of this write, and not of the start of the sweep. The ETag of the
+                    # task list uses the newest time, and a user can change a task during the sweep.
+                    Task.objects.filter(id__in=going).update(
+                        is_archived=True, task_modified_datetime=dt.datetime.now(dt.UTC)
+                    )
 
             # After the write, not before it. A reader that arrives between the two finds no cache
             # entry, reads a data file that is still there, and keeps the plot for thirty days.
-            for task in batch:
+            for task in removed:
                 task.forget_derived_cache()
 
             if heartbeat is not None:
@@ -2059,43 +2276,81 @@ def do_maintenance(heartbeat: t.Callable[[], None] | None = None):
     which from outside is indistinguishable from a dead runner: the queue page would tell every
     user that their tasks are not being processed while all the slots were in fact busy.
     """
-    # no maxtime parameter: one used to be accepted and silently ignored (its only reference was a
-    # commented-out call), which read as a five-minute bound on the sweep that did not exist
 
     def logfunc(x):
         log_general(f"Maintenance: {x}")
+
+    def run_step(name: str, step: t.Callable[[], object]) -> None:
+        """Run one step. An error goes to the log, and the next steps run."""
+        if heartbeat is not None:
+            heartbeat()
+        # a step whose connection the database closed must not take the connection from the next step
+        replace_lost_connection()
+        try:
+            step()
+        except Exception as ex:  # noqa: BLE001 (one step must not stop the other steps)
+            logfunc(f"ERROR: the step '{name}' failed: {ex}")
 
     sweeps: list[dict[str, t.Any]] = [
         {"days_ago": 14, "harddeleterecord": False, "request_type": "IMGZIP"},
         {"days_ago": 14, "harddeleterecord": False, "request_type": "SSOSTACK"},
         {"days_ago": 183, "harddeleterecord": False, "request_type": "FP"},
-        # archived (user-deleted) API tasks: remove the database records and files
-        {"days_ago": 7, "harddeleterecord": True, "is_archived": True, "from_api": True},
-        # other API tasks
+        # API tasks, also the archived tasks. Not before 31 days: the statistics of the last 30 days
+        # (views.statslongterm) count the rows, and many API clients delete each task.
         {"days_ago": 31, "harddeleterecord": True, "from_api": True},
         # Any old tasks
         {"days_ago": 183, "harddeleterecord": True},
     ]
 
     for sweep in sweeps:
-        if heartbeat is not None:
-            heartbeat()
-        remove_old_tasks(**sweep, logfunc=logfunc, heartbeat=heartbeat)
+        run_step(f"remove_old_tasks {sweep}", partial(remove_old_tasks, **sweep, logfunc=logfunc, heartbeat=heartbeat))
 
-    remove_unverified_accounts(logfunc=logfunc)
+    run_step("remove_unverified_accounts", partial(remove_unverified_accounts, logfunc=logfunc))
 
-    remove_tasks_of_inactive_users(logfunc=logfunc, heartbeat=heartbeat)
+    run_step(
+        "remove_tasks_of_inactive_users",
+        partial(remove_tasks_of_inactive_users, logfunc=logfunc, heartbeat=heartbeat),
+    )
 
-    removed = taskqueue.remove_old_usage_records()
-    logfunc(f"Removed {removed} usage records that are older than {taskqueue.USAGE_RETENTION_DAYS} days")
+    def remove_old_usage() -> None:
+        removed = taskqueue.remove_old_usage_records()
+        logfunc(f"Removed {removed} usage records that are older than {taskqueue.USAGE_RETENTION_DAYS} days")
+
+    run_step("remove_old_usage_records", remove_old_usage)
 
     # after the sweeps, because a sweep can delete the last unfinished task of a batch
-    batches = send_pending_batch_emails(logfunc=logfunc, heartbeat=heartbeat)
-    logfunc(f"Sent the email of {batches} batches whose last unfinished task went before it finished")
+    def send_batch_emails() -> None:
+        batches = send_pending_batch_emails(logfunc=logfunc, heartbeat=heartbeat)
+        logfunc(f"Sent the email of {batches} batches whose last unfinished task went before it finished")
 
-    if heartbeat is not None:
-        heartbeat()
-    remove_old_remote_files(logfunc)
+    run_step("send_pending_batch_emails", send_batch_emails)
+
+    run_step("remove_old_remote_files", partial(start_remote_clean_up, logfunc))
+
+
+# The thread of the last call of start_remote_clean_up, or None.
+_remote_clean_up: threading.Thread | None = None
+
+
+def start_remote_clean_up(logfunc: t.Callable[[t.Any], None]) -> threading.Thread | None:
+    """Start remove_old_remote_files in a thread, and return the thread.
+
+    If sc01 does not reply, the clean-up waits for the time limits of ssh. The wait for the lock of
+    open_ssh_master has no time limit. The main loop starts each task and writes the status file, and
+    thus it must not wait for them. The thread reads no database, and it does not keep the task runner
+    alive. If the thread of the last maintenance still runs, no new thread starts, and the result is
+    None.
+    """
+    global _remote_clean_up  # noqa: PLW0603
+    if _remote_clean_up is not None and _remote_clean_up.is_alive():
+        logfunc("ERROR: the last removal of the old remote files still runs, so no new one starts")
+        return None
+
+    _remote_clean_up = threading.Thread(
+        target=remove_old_remote_files, args=(logfunc,), name="remote-clean-up", daemon=True
+    )
+    _remote_clean_up.start()
+    return _remote_clean_up
 
 
 # The minimum time between two log lines of one repeated error of the main loop; see RepeatedErrorLog.

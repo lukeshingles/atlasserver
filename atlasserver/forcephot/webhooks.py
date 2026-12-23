@@ -168,6 +168,11 @@ def validate_callback_url(url: str) -> str:
         msg = f"callback_url must be at most {MAX_CALLBACK_URL_LENGTH} characters"
         raise CallbackUrlError(msg)
 
+    # http.client writes the request line in ASCII, so a request to such a URL always fails
+    if not url.isascii():
+        msg = "callback_url must contain only ASCII characters. Percent-encode the other characters."
+        raise CallbackUrlError(msg)
+
     parsed = urlparse(url)
 
     # http is allowed only in development, where the callback target is typically a local script

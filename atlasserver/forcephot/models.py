@@ -655,16 +655,22 @@ class Task(models.Model):
             # a parent while it copies the parent's data file for a new image request, so that
             # copy is complete, or not started, by the time the file is reclaimed here.
             #
-            # The lock also reads the marker of an attempt and its start time. The instance can
-            # be older than the start of the attempt.
+            # The lock also reads the marker of an attempt, its start time, and the finish time.
+            # The instance can be older than the start of the attempt or the finish. A task that
+            # finished after the read of the instance is archived below, as each finished task.
             openattempt: tuple[bool, dt.datetime | None] | None = None
             if self.pk is not None:
-                openattempt = (
+                locked = (
                     Task.objects.select_for_update()
                     .filter(pk=self.pk)
-                    .values_list("attempt_open", "starttimestamp")
+                    .values_list("attempt_open", "starttimestamp", "finishtimestamp")
                     .first()
                 )
+                if locked is not None:
+                    openattempt = locked[:2]
+                    if locked[2] is not None and not self.finished():
+                        self.finishtimestamp = locked[2]
+                        self._localresultfile_cache = UNSET
 
             # cleanup associated files when removing a task object from the database
             self.delete_result_files()
@@ -722,8 +728,8 @@ class UsageDay(models.Model):
 
     A table of its own, and not a sum of the rows of Task, for two reasons. A row of Task goes
     away: a user can delete a task that waits or runs, and the maintenance of the task runner
-    deletes old rows, the rows of archived API tasks first. And a row of Task holds only the last
-    attempt. A sum of the rows of Task is thus too low for the users with the most tasks.
+    deletes old rows, the rows of API tasks first. And a row of Task holds only the last attempt.
+    A sum of the rows of Task is thus too low for the users with the most tasks.
 
     One row for each day, and not one row for each attempt: the queue order reads all the rows at
     each renumbering.

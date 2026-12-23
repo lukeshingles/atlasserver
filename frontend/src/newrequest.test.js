@@ -204,6 +204,39 @@ describe('NewRequest', () => {
         assert.deepEqual(global.newtaskids, [7]);
     });
 
+    test('a value that changed during the request stays after its success', async () => {
+        let answer;
+        global.fetch = () => new Promise((resolve) => { answer = resolve; });
+        window.localStorage.setItem('radeclist', '150.0 20.0');
+        window.localStorage.setItem('comment', 'first request');
+        const { container } = await renderForm();
+
+        container.querySelector('#newrequest').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+        await flush();
+        await setValue(container.querySelector('#id_radeclist'), '151.0 21.0');
+        answer({ status: 201, json: () => Promise.resolve([{ id: 7 }]) });
+        await flush(50);
+
+        assert.equal(container.querySelector('#id_radeclist').value, '151.0 21.0');
+        assert.equal(window.localStorage.getItem('radeclist'), '151.0 21.0');
+        assert.equal(container.querySelector('#id_comment').value, '', 'an unchanged field is cleared');
+        assert.equal(window.localStorage.getItem('comment'), null);
+    });
+
+    test('only a refused login gives the advice to log in again', async () => {
+        for (const [status, advice] of [[401, true], [403, true], [429, false], [500, false]]) {
+            global.fetch = () => jsonResponse(status, {});
+            const { container } = await renderForm();
+
+            container.querySelector('#newrequest').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+            await flush(50);
+
+            const message = container.querySelector('p.errors').textContent;
+            assert.ok(message.includes('HTTP ' + status), message);
+            assert.equal(message.includes('log in again'), advice, message);
+        }
+    });
+
     test('a network failure is reported rather than silently dropped', async () => {
         global.fetch = () => Promise.reject(new Error('offline'));
         const { container } = await renderForm();

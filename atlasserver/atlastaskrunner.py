@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Command line tool to start/stop/restart the task runner in a tmux session."""
 
+import contextlib
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import psutil
@@ -66,6 +69,20 @@ TASKRUNNER_PIDFILE = Path("/tmp/atlasforced/taskrunner.pid")
 SUPERVISOR_SCRIPT = "supervise_atlastaskrunner.sh"
 
 
+# The Python script that the supervisor starts. Its slot processes are its child processes.
+RUNNER_SCRIPT = "main.py"
+
+# How long stop() waits for the task runner. A slot first stops its remote command on sc01, which
+# can take more than one minute if sc01 replies slowly; see REMOTE_STOP_TIMEOUT_SECONDS and
+# SSH_MASTER_CONNECT_SECONDS in taskrunner/main.py.
+STOP_WAIT_SECONDS: float = 180.0
+
+# How long stop() waits for the processes after it closed the tmux session.
+CLOSE_WAIT_SECONDS: float = 10.0
+
+STOP_POLL_SECONDS: float = 0.5
+
+
 def is_supervisor_process(pid: int) -> bool:
     """Return True if the process with this pid runs SUPERVISOR_SCRIPT.
 
@@ -91,6 +108,80 @@ def read_pidfile(pidfile: Path) -> int | None:
     except ValueError:
         print(f"Ignoring unreadable pid file {pidfile}")
         return None
+
+
+def session_pids() -> list[int]:
+    """Return the ids of the processes in the tmux session, each parent before its child processes."""
+    result = subprocess.run(
+        ["tmux", "list-panes", "-s", "-t", "atlastaskrunner", "-F", "#{pane_pid}"],
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    pids: list[int] = []
+    for panepid in result.stdout.split():
+        with contextlib.suppress(psutil.Error, ValueError):
+            pane = psutil.Process(int(panepid))
+            pids += [pane.pid, *(child.pid for child in pane.children(recursive=True))]
+    return pids
+
+
+def running_supervisor() -> psutil.Process | None:
+    """Return the process of the supervisor, or None if it does not run.
+
+    The pid file has the id of the process. If there is no such file, for example because the system
+    removed the old files in /tmp, the supervisor is a process of the tmux session.
+    """
+    pid = read_pidfile(TASKRUNNER_PIDFILE) if TASKRUNNER_PIDFILE.is_file() else None
+    candidates: list[int] = [] if pid is None else [pid]
+    if not any(map(is_supervisor_process, candidates)) and taskrunner_session_exists():
+        candidates = session_pids()
+    for candidate in candidates:
+        if is_supervisor_process(candidate):
+            with contextlib.suppress(psutil.Error):
+                return psutil.Process(candidate)
+    return None
+
+
+def runner_processes(supervisor: psutil.Process) -> list[psutil.Process]:
+    """Return the task runner that this supervisor started, and then its slot processes."""
+    found: list[psutil.Process] = []
+    with contextlib.suppress(psutil.Error):
+        for child in supervisor.children():
+            # a process that ends during this loop has no command line and no children
+            with contextlib.suppress(psutil.Error):
+                if any(Path(arg).name == RUNNER_SCRIPT for arg in child.cmdline()):
+                    found.append(child)
+                    found += child.children()
+    return found
+
+
+def wait_for_end(processes: list[psutil.Process], seconds: float) -> bool:
+    """Wait for the end of the processes. Return whether all of them ended in this time."""
+    _gone, alive = psutil.wait_procs(processes, timeout=seconds)
+    return not alive
+
+
+def interrupt_runner(supervisor: psutil.Process) -> bool:
+    """Send SIGINT to the task runner and its slots, and wait. Return whether the supervisor ended.
+
+    The signal goes to the processes and not through the keys of tmux. In the copy mode of tmux,
+    the key C-c ends the copy mode, and no process gets a signal. The supervisor ends after the
+    task runner ends.
+    """
+    signalled: set[psutil.Process] = set()
+    deadline = time.monotonic() + STOP_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        # The list is read again on each pass: a slot can start just before the task runner gets
+        # its signal, and the supervisor can start the task runner again after a crash.
+        for process in runner_processes(supervisor):
+            if process not in signalled:
+                signalled.add(process)
+                with contextlib.suppress(psutil.Error):
+                    process.send_signal(signal.SIGINT)
+        if wait_for_end([supervisor], STOP_POLL_SECONDS):
+            return True
+    return False
 
 
 def start() -> None:
@@ -120,16 +211,35 @@ def start() -> None:
     print_tips()
 
 
-def stop() -> None:
-    """Stop the task runner."""
-    if taskrunner_session_exists():
-        print("Stopping atlastaskrunner tmux session")
-        run_command(["tmux", "send-keys", "-t", "atlastaskrunner", "C-C"])
-        run_command(["tmux", "kill-session", "-t", "atlastaskrunner"])
-    else:
+def stop() -> bool:
+    """Stop the task runner. Return whether it ended, so that a new task runner can start."""
+    supervisor = running_supervisor()
+    if supervisor is None and not taskrunner_session_exists():
         print("task runner tmux session does not exist")
 
-    TASKRUNNER_PIDFILE.unlink(missing_ok=True)
+    processes: list[psutil.Process] = []
+    if supervisor is not None:
+        print(f"Stopping the task runner. This can take up to {STOP_WAIT_SECONDS:.0f} seconds.")
+        if not interrupt_runner(supervisor):
+            print("The task runner did not stop in this time")
+        # The slots are not in this list. A slot that waits for sc01 finds the end of the task
+        # runner itself, and a new task runner can work at the same time.
+        processes = [supervisor, *runner_processes(supervisor)[:1]]
+
+    # the session ends with the supervisor, so it can be gone now
+    if taskrunner_session_exists():
+        print("Stopping atlastaskrunner tmux session")
+        run_command(["tmux", "kill-session", "-t", "atlastaskrunner"])
+
+    if not wait_for_end(processes, CLOSE_WAIT_SECONDS):
+        pids = ", ".join(str(process.pid) for process in processes if process.is_running())
+        print(f"ERROR: the task runner still runs (process ids: {pids})")
+        return False
+
+    # Only a file of a supervisor that ended. The file of a supervisor that runs prevents a second one.
+    if running_supervisor() is None:
+        TASKRUNNER_PIDFILE.unlink(missing_ok=True)
+    return True
 
 
 def main() -> None:
@@ -138,11 +248,14 @@ def main() -> None:
         start()
 
     elif len(sys.argv) == 2 and sys.argv[1] == "restart":
-        stop()
+        if not stop():
+            print("The new task runner did not start, because two task runners must not use one queue")
+            sys.exit(1)
         start()
 
     elif len(sys.argv) == 2 and sys.argv[1] == "stop":
-        stop()
+        if not stop():
+            sys.exit(1)
 
     elif len(sys.argv) >= 2 and sys.argv[1] == "log":
         run_command(

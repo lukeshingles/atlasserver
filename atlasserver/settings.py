@@ -10,6 +10,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 import os
 import platform
 from pathlib import Path
+from typing import Any
 from typing import cast
 
 from django.core.exceptions import ImproperlyConfigured
@@ -406,21 +407,28 @@ SPECTACULAR_SETTINGS = {
     "SCHEMA_PATH_PREFIX": "/",
 }
 
-MAILERS = {
-    "default": {
-        "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
-        "OPTIONS": {
-            "host": "smtp.gmail.com",
-            "port": 587,
-            "use_tls": True,
-            # admin error mail is sent synchronously from the request thread, so without a timeout
-            # an unreachable mail server holds that worker (and eventually the whole pool)
-            # indefinitely
-            "timeout": 10,
-            "username": os.environ.get("ATLASSERVER_EMAIL_HOST_USER"),
-            "password": os.environ.get("ATLASSERVER_EMAIL_HOST_PASSWORD"),
-        },
+_SMTP_MAILER: dict[str, Any] = {
+    "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+    "OPTIONS": {
+        "host": "smtp.gmail.com",
+        "port": 587,
+        "use_tls": True,
+        # admin error mail is sent synchronously from the request thread, so without a timeout
+        # an unreachable mail server holds that worker (and eventually the whole pool)
+        # indefinitely
+        "timeout": 10,
+        "username": os.environ.get("ATLASSERVER_EMAIL_HOST_USER"),
+        "password": os.environ.get("ATLASSERVER_EMAIL_HOST_PASSWORD"),
     },
+}
+
+MAILERS = {
+    # the callers catch the error of this mailer, for example to refuse a registration with no email
+    "default": _SMTP_MAILER,
+    # The error reports of the mail_admins handler. An error of the mail server must not go out of
+    # the handler: each middleware layer reports it as a new server error, and each report waits for
+    # the mail server again.
+    "admins": {**_SMTP_MAILER, "OPTIONS": {**_SMTP_MAILER["OPTIONS"], "fail_silently": True}},
 }
 
 SERVER_EMAIL = os.environ.get("ATLASSERVER_EMAIL_HOST_USER")
@@ -468,6 +476,7 @@ LOGGING = {
             # Django logs a 404 at WARNING, so this handler at ERROR sends no mail for one
             "class": "django.utils.log.AdminEmailHandler",
             "include_html": True,
+            "using": "admins",
         },
         "file": {
             "level": "ERROR",
@@ -478,7 +487,8 @@ LOGGING = {
     },
     "loggers": {
         "django": {
-            "handlers": ["console", "mail_admins", "file"],
+            # the file first: a slow mail server must not delay the record of the error
+            "handlers": ["console", "file", "mail_admins"],
             "level": "INFO",
         },
         # this project's own modules. Without an entry here they inherit a root logger that has no
