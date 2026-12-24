@@ -5598,8 +5598,9 @@ class TaskRunnerPidFileTests(TestCase):
         ]
         # the new supervisor finds this pid file and ends at once, so a start reports nothing true
         with mock.patch.object(atlastaskrunner.psutil, "Process", return_value=supervisor):
+            results: list[t.Any] = []
             try:
-                self.start_with_pid_of(supervisor, results := [])
+                self.start_with_pid_of(supervisor, results)
             except SystemExit as ex:
                 exitcode = ex.code
             else:
