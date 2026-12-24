@@ -124,6 +124,8 @@ INSTALLED_APPS = [
 # rather than through LOGGING below, so leaving it installed and filtering the log is not an option.
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    # before each middleware and view that reads the fields of the request
+    "atlasserver.forcephot.middleware.refuse_unusual_charsets",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -448,6 +450,9 @@ LOGGING = {
         "require_debug_true": {
             "()": "django.utils.log.RequireDebugTrue",
         },
+        "not_unavailable": {
+            "()": "atlasserver.errorreports.UnavailableFilter",
+        },
     },
     "formatters": {
         "timestamp": {
@@ -473,7 +478,7 @@ LOGGING = {
         },
         "mail_admins": {
             "level": "ERROR",
-            "filters": ["require_debug_false"],
+            "filters": ["require_debug_false", "not_unavailable"],
             # Django logs a 404 at WARNING, so this handler at ERROR sends no mail for one
             "class": "atlasserver.errorreports.ErrorMailHandler",
             # The HTML part shows the local variables of each frame. These can be a password, an API

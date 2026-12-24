@@ -155,8 +155,9 @@ export function NewRequest({ allow_stack_rock, fetchData }) {
     React.useEffect(() => { latestvalues.current = values; }, [values]);
 
     // The fields stay enabled during a request. A value that the user changed after the submission
-    // belongs to the next request, so it stays. The fields that are linked to it stay too: without
-    // its checkbox, a new proper motion would be hidden, and the request would leave it out.
+    // belongs to the next request, so it stays. The other fields of its group stay too; see
+    // LINKED_FIELDS. Without its checkbox, the form hides a new proper motion, and the next request
+    // does not contain it.
     function resetForm(submitted) {
         const changed = (name) => latestvalues.current[name] !== submitted[name];
         const linked = (name) => LINKED_FIELDS.find((names) => names.includes(name)) ?? [name];

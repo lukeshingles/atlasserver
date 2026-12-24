@@ -37,9 +37,15 @@ PLOT_PROCESS_CONTEXT: t.Final = multiprocessing.get_context("spawn")
 #   hyphen, as in "12-34-56".
 # - Three numbers with dots between them, as in "05.12.34.5". The minutes and the seconds have two
 #   digits, because "12.34.5" can also be 12 h 34.5 min.
-_SEPARATOR = r"(?:[^\d.+\-\u2012\u2013\u2212]+|-)"
+# Each dash and each plus or minus sign of Unicode that a user can paste in place of a sign.
+_SIGNS = (
+    r"+\-\u00ad\u00af\u00b1\u02d7\u058a\u05be\u1400\u1806\u2010-\u2015\u2043\u207a\u207b\u208a\u208b\u2212\u2213"
+    r"\u2795\u2796\u2e17\u2e1a\u2e3a\u2e3b\u2e40\u2e5d\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe62\ufe63\uff0b\uff0d"
+    r"\U00010d6e\U00010ead"
+)
+_SEPARATOR = rf"[^\d.{_SIGNS}]+"
 SEXAGESIMAL_PATTERN: t.Final = re.compile(
-    rf"\s*[+-]?(?:\d+{_SEPARATOR}\d+{_SEPARATOR}\d+(?:\.\d*)?[^\d.]*"
+    rf"\s*[+-]?(?:(?:\d+{_SEPARATOR}\d+{_SEPARATOR}|\d+-\d+-)\d+(?:\.\d*)?[^\d.]*"
     r"|\d{1,2}\.[0-5]\d\.[0-5]\d(?:\.\d*)?\s*)"
 )
 

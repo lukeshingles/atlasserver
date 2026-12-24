@@ -187,8 +187,8 @@ def charge_usage(userid: int, seconds: float, when: dt.datetime | None = None) -
     """Add one attempt with this run time to the usage record of the user for the day of `when`.
 
     The task runner calls this at the end of each attempt: a finish, an attempt that failed, and
-    a task that its user cancelled while it ran. The usage records thus hold all the time that
-    the tasks of a user had a slot. They do not change when the user or the maintenance deletes
+    a task that its user cancelled while it ran. The usage records thus hold the run time of
+    all the attempts of a user. They do not change when the user or the maintenance deletes
     the row of a task.
 
     Two slots can finish tasks of one user at the same time. The update adds in the database, and

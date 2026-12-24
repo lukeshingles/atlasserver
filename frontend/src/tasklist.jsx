@@ -621,7 +621,7 @@ export const Task = React.memo(function Task(props) {
 
     if (task.request_type == 'IMGZIP') {
         const imagetype = task.use_reduced ? 'reduced' : 'difference';
-        taskbox.push(<p key="imgrequestnote">Up to the first 1000 {imagetype} images will be retrieved. The server deletes this image request and its ZIP file 14 days after the request finishes.</p>);
+        taskbox.push(<p key="imgrequestnote">This request retrieves a maximum of 1000 {imagetype} images. The server deletes this image request and its ZIP file 14 days after the request finishes.</p>);
     }
 
     // What the task is, as label and value pairs rather than a run of sentences: down a list of

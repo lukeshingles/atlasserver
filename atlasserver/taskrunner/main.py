@@ -10,9 +10,9 @@ import math
 import multiprocessing as mp
 import os
 import pwd
+import re
 import shutil
 import smtplib
-import socket
 import stat
 import subprocess
 import threading
@@ -29,6 +29,7 @@ from signal import SIGTERM
 import django
 from django.conf import settings
 from django.core.mail import EmailMessage
+from django.core.mail import mailers
 from django.db import close_old_connections
 from django.db import DatabaseError
 from django.db import InterfaceError
@@ -62,6 +63,12 @@ from atlasserver.forcephot.models import Task
 from atlasserver.forcephot.webhooks import send_task_callback
 
 TASK_MAXTIME_SECONDS: int = 4 * 3600
+
+# The time limit of the image script after the program of a task; see limited_image_script.
+IMAGE_SCRIPT_MAXTIME_SECONDS: int = 300
+
+# The time after which timeout sends SIGKILL to a program that did not end after its SIGTERM.
+REMOTE_KILL_WAIT_SECONDS: int = 30
 
 # the exit status ssh itself gives when the connection fails, as opposed to the status of the
 # remote command
@@ -137,6 +144,9 @@ STOP_MARKER: t.Final = "atlasserver-stopped"
 # The exit code of timeout for a program that reached the time limit of an attempt.
 REMOTE_TIME_LIMIT_CODE: int = 124
 
+# The exit code of timeout for a program that ended only after the SIGKILL.
+REMOTE_KILLED_CODE: int = 137
+
 # The exit codes that show that the program of a task did not complete. The codes 125 to 127 are for
 # a program that did not start. The codes 129 to 192 are for a program that a signal stopped: 128
 # plus the number of the signal, which is 64 or less. A higher code is from the program itself,
@@ -147,14 +157,25 @@ REMOTE_COMMAND_FAILED_CODES: range = range(REMOTE_TIME_LIMIT_CODE, 193)
 REMOTE_FAILED_MARKER: t.Final = "atlasserver-command-failed"
 REMOTE_TIME_LIMIT_MARKER: t.Final = "atlasserver-time-limit"
 
-# An awk program that keeps the header and the lines that start with a number. The other lines are
-# diagnostic text. They go to stderr, and thus to the log of the slot. A file with no number keeps
-# its text, because the text then says why there is no photometry.
+# An awk program that prints the header, the photometry rows, and the damaged rows. The other lines
+# are diagnostic text. They go to stderr, and thus to the log of the slot. A file with no header or
+# with no row keeps its text, because the text then says why there is no photometry.
+# The conditions of `keep` agree with is_photometry_row and has_photometry.
 KEEP_PHOTOMETRY_AWK: t.Final = (
-    r"/^[ \t]*#/ || (/MJD/ && /uJy/) {print; next} "
-    r"/^[ \t]*[-+]?[.0-9]/ {print; numbers++; next} "
-    r"{text[count++] = $0} "
-    r'END {for (i = 0; i < count; i++) if (numbers) print text[i] | "cat 1>&2"; else print text[i]}'
+    r"function number(x) {return x ~ /^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$/ || "
+    r"x ~ /^[-+]?([nN][aA][nN]|[iI][nN][fF]([iI][nN][iI][tT][yY])?)$/} "
+    r"{line[NR] = $0} "
+    r'!header {names = $0; sub(/^#+/, "", names); columns = split(names, name); mjd = 0; ujy = 0; '
+    r'for (i = columns; i > 0; i--) {if (name[i] == "MJD") mjd = i; if (name[i] == "uJy") ujy = i} '
+    r"if (mjd && ujy) header = NR} "
+    r"END {if (header) print line[header]; "
+    r"for (n = 1; n <= NR; n++) if (header && n != header) {"
+    r"fields = split(line[n], field); numbers = 0; for (i = 1; i <= fields; i++) numbers += number(field[i]); "
+    r"row = (fields == columns && number(field[mjd]) && number(field[ujy])); rows += row; "
+    r"keep[n] = (row || 2 * numbers >= columns || 2 * numbers > fields || "
+    r"field[1] ~ /^[0-9][0-9][0-9][0-9][0-9][.][0-9]/)} "
+    r"for (n = 1; n <= NR; n++) if (n != header) {"
+    r'if (rows && !keep[n]) print line[n] | "cat 1>&2"; else print line[n]}}'
 )
 
 # The directory on sc01 that holds the files of the tasks.
@@ -345,6 +366,10 @@ def ssh_options(
     ]
 
 
+# How long a slot waits between two tries for the lock of its ssh connection.
+SSH_LOCK_POLL_SECONDS: float = 0.2
+
+
 def open_ssh_master(
     slotid: int, sshoptions: t.Sequence[str], logfunc: t.Callable[[t.Any], None], *, stop: bool = False
 ) -> bool:
@@ -368,7 +393,19 @@ def open_ssh_master(
         # file. The lock ends when the file closes, and also when this process ends.
         lockfd = os.open(lockfile, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(lockfd) as flock:
-            fcntl.flock(flock, fcntl.LOCK_EX)
+            # A slot of the group can hold the lock for the full time of a connection try. A slot
+            # that must stop does not wait for it. The stop connection has no such check, because
+            # the stop of a remote command needs it.
+            while True:
+                try:
+                    fcntl.flock(flock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not stop and attempt_must_stop():
+                        return False
+                    time.sleep(SSH_LOCK_POLL_SECONDS)
+            if not stop and attempt_must_stop():
+                return False
 
             # the check asks only the local master, so it makes no connection
             check = subprocess.run(
@@ -506,9 +543,9 @@ def stop_remote_job(
     function finds the pid file. The stop file stays, because the remote command can start after
     this function ends. The hourly maintenance removes it later; see remove_old_remote_files.
 
-    With delete_files, the remote files of the task go also: the task has no row, and nothing
-    collects them. Without it, only the pid file goes, because the next attempt of the task
-    writes the same file names.
+    With delete_files, the remote files of the task go also, because nothing collects them. The
+    task has no row, or the program of its attempt reached the time limit. Without delete_files,
+    only the pid file goes, because the next attempt of the task writes the same file names.
 
     The stop uses the stop connection of the group of the slot; see ssh_connection_name.
     """
@@ -691,7 +728,19 @@ def remote_result_filename(task) -> str | None:
 
 def limited(command: str) -> str:
     """Return the remote shell command with a low priority and the time limit of an attempt."""
-    return f"nice -n 19 timeout {TASK_MAXTIME_SECONDS:.1f}s {command}"
+    return f"nice -n 19 timeout --kill-after={REMOTE_KILL_WAIT_SECONDS}s {TASK_MAXTIME_SECONDS:.1f}s {command}"
+
+
+def limited_image_script(command: str) -> str:
+    """Return the remote shell command of an image script with a time limit of its own.
+
+    The result file is complete before this script starts. At the limit, the task finishes with no image.
+    """
+    return (
+        f"timeout --kill-after={REMOTE_KILL_WAIT_SECONDS}s {IMAGE_SCRIPT_MAXTIME_SECONDS}s "
+        f"{REMOTE_SCRIPT_RUNNER} {command}"
+        ' || echo "The image script ended with exit code $?" >&2'
+    )
 
 
 def keep_exit_code(command: str, codefile: Path) -> str:
@@ -717,19 +766,21 @@ def fail_if_incomplete(codefile: Path, cleanup: str = "") -> str:
     The output of a command that did not complete can have only some of its rows. The remote shell
     then prints REMOTE_FAILED_MARKER to stderr, runs `cleanup`, and ends. runtask finds the marker,
     and the task gets a new attempt. An empty codefile, e.g. on a full disk, has the same effect.
-    At the time limit, the remote shell also prints REMOTE_TIME_LIMIT_MARKER.
+    For the codes of timeout at its limit, the remote shell also prints REMOTE_TIME_LIMIT_MARKER.
+    If the attempt reached its time limit, the task then gets an error message and no new attempt.
 
-    Each code out of REMOTE_COMMAND_FAILED_CODES is from the script itself. The scripts are not in
-    this repository, and their codes have no description here. Thus such a code only goes to
+    A code that is not in REMOTE_COMMAND_FAILED_CODES is from the program itself. The programs are
+    not in this repository, and their codes have no description here. Thus such a code only goes to
     stderr, which the log of the slot shows. The remote command continues, and runtask uses the
-    files that it finds. A script can give such a code for a target with no data. A new attempt for
-    that code would then repeat without a limit.
+    files that it finds. A program can give such a code for a target with no data. With a new
+    attempt for that code, the task starts again without a limit.
     """
     lowest, highest = REMOTE_COMMAND_FAILED_CODES[0], REMOTE_COMMAND_FAILED_CODES[-1]
     return (
         f"code=$(cat {codefile}); rm -f {codefile}; "
         'if [ "$code" != 0 ]; then echo "The command of the task ended with exit code $code" >&2; fi; '
-        f'if [ "$code" = {REMOTE_TIME_LIMIT_CODE} ]; then echo {REMOTE_TIME_LIMIT_MARKER} >&2; fi; '
+        f'if [ "$code" = {REMOTE_TIME_LIMIT_CODE} ] || [ "$code" = {REMOTE_KILLED_CODE} ]; '
+        f"then echo {REMOTE_TIME_LIMIT_MARKER} >&2; fi; "
         f'if [ "${{code:-{highest}}}" -ge {lowest} ] && [ "${{code:-{highest}}}" -le {highest} ]; '
         f"then echo {REMOTE_FAILED_MARKER} >&2; {cleanup}exit 1; fi; "
     )
@@ -782,11 +833,12 @@ def build_fp_command(task, remoteresultfile: Path, codefile: Path) -> str:
     atlascommand = keep_exit_code(limited(atlascommand), codefile)
     atlascommand += f" | {checked('sort -n')}"
     # before the file, because the image script below reads each line of the file as a row
-    atlascommand += f" | {checked(f"awk '{KEEP_PHOTOMETRY_AWK}'")}"
+    # LC_ALL=C: in a UTF-8 locale, some awk programs stop at a byte that is not UTF-8
+    atlascommand += f" | {checked(f"LC_ALL=C awk '{KEEP_PHOTOMETRY_AWK}'")}"
     atlascommand += f" | {checked(f'tee {remoteresultfile}')}; "
     atlascommand += fail_if_incomplete(codefile)
-    atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimage.py {remoteresultfile}"
-    atlascommand += " red" if task.use_reduced else " diff"
+    imagetype = "red" if task.use_reduced else "diff"
+    atlascommand += limited_image_script(f"~/atlas_gettaskimage.py {remoteresultfile} {imagetype}")
 
     return atlascommand
 
@@ -810,10 +862,10 @@ def build_ssostack_command(
     if task.user_id in settings.TEST_USERS:
         atlascommand += " sites='hko mlo chl sth tdo'"
     atlascommand = keep_exit_code(limited(atlascommand), codefile)
-    atlascommand += f" | tee {remotedatafile}; "
+    atlascommand += f" | {checked(f'tee {remotedatafile}')}; "
     atlascommand += fail_if_incomplete(codefile, cleanup=f"rm -rf {remotetaskdir}; ")
     atlascommand += f" mv {remotetaskdir}/*.fits {remoteresultfile}; "
-    atlascommand += f"{REMOTE_SCRIPT_RUNNER} ~/atlas_gettaskimage_ssostack.py {remoteresultfile}; "
+    atlascommand += f"{limited_image_script(f'~/atlas_gettaskimage_ssostack.py {remoteresultfile}')}; "
     atlascommand += f" rm -rf {remotetaskdir}"
 
     return atlascommand
@@ -831,10 +883,14 @@ def is_number(text: str) -> bool:
 def has_photometry(line: str, columns: t.Sequence[str]) -> bool:
     """Return whether a line that is not a photometry row has photometry, e.g. a row that is cut.
 
-    Such a line starts with a number, or the count of its numbers is half of the columns or more.
+    Such a line starts with an MJD, or more than half of its fields are numbers, or the count of its
+    numbers is half of the columns or more. KEEP_PHOTOMETRY_AWK has the same conditions.
     """
     fields = line.split()
-    return is_number(fields[0]) or 2 * sum(map(is_number, fields)) >= len(columns)
+    numbers = sum(map(is_number, fields))
+    return (
+        2 * numbers >= len(columns) or 2 * numbers > len(fields) or re.match(r"[0-9]{5}\.[0-9]", fields[0]) is not None
+    )
 
 
 def is_photometry_row(line: str, columns: t.Sequence[str]) -> bool:
@@ -846,7 +902,7 @@ def is_photometry_row(line: str, columns: t.Sequence[str]) -> bool:
 
 
 def clean_result_file(localresultfile: Path, logfunc: t.Callable[[t.Any], None]) -> str | None:
-    """Remove the lines that are not photometry from a result file. Return why it holds no usable data, or None.
+    """Remove the lines that are not photometry from a result file. Return the error message of the task, or None.
 
     The remote host can mix a diagnostic line into the output. The plot, the image script and the
     programs of the users read each line as a row. The log of the slot shows the number of the lines
@@ -1147,9 +1203,10 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
                         logfunc(f"ERROR: could not check if the task exists: {ex}")
                 # no query: a flag and a pipe of the parent process
                 stopping = attempt_must_stop()
+                # the remote limits end the remote command before this limit
                 timed_out = (now - starttime) >= (
-                    TASK_MAXTIME_SECONDS + 30
-                )  # give a little extra time for cleanup after timeout
+                    TASK_MAXTIME_SECONDS + IMAGE_SCRIPT_MAXTIME_SECONDS + 2 * REMOTE_KILL_WAIT_SECONDS + 30
+                )
                 if (now - lastlogtime) >= 10:
                     logfunc(f"ssh has been running for {now - starttime:.0f} seconds        ")
                     lastlogtime = now
@@ -1167,14 +1224,13 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=10)  # reap the process to avoid leaving a zombie
 
-            # The kill above stops only the local ssh client. The remote timeout limits only the
-            # program of the task. It sets no limit for the image script after that program. The
-            # program can also ignore SIGTERM. Thus the remote command can still run after the local
-            # time limit. A cancelled task has no row, and a task at the time limit has no result.
-            # The files of the two go too.
-            stop_remote_job(task.id, token, slotid, logfunc, delete_files=cancelled or timed_out)
-            if timed_out:
-                return None, time_limit_error(task)
+            # The kill above stops only the local ssh client, so the stop below ends the remote
+            # command. A cancelled task has no row, and thus its remote files go also.
+            #
+            # The remote time limits end the program and the image script before the local time
+            # limit. At the local limit, something else holds the ssh session, and the program can
+            # be complete. Thus the files stay, and the task gets a new attempt.
+            stop_remote_job(task.id, token, slotid, logfunc, delete_files=cancelled)
             return None, None  # don't finish with an error message, because we'll retry it later
 
     stdout, stderr = proc.communicate()
@@ -1217,11 +1273,11 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
     # clocks of the two hosts are not equal, so the comparison has a margin.
     if (
         REMOTE_TIME_LIMIT_MARKER in (stderr or "")
-        or (task.request_type == "IMGZIP" and proc.returncode == REMOTE_TIME_LIMIT_CODE)
+        or (task.request_type == "IMGZIP" and proc.returncode in {REMOTE_TIME_LIMIT_CODE, REMOTE_KILLED_CODE})
     ) and sshruntime >= 0.95 * TASK_MAXTIME_SECONDS:
         # A new attempt needs the same time, so it ends in the same way. Without an error message,
-        # the task keeps a slot, and its user gets no answer.
-        logfunc("ERROR: the command of the task reached the time limit on sc01")
+        # the task uses a slot until the time limit in each attempt, and its user gets no answer.
+        logfunc("ERROR: the program of the task reached the time limit on sc01")
         stop_remote_job(task.id, token, slotid, logfunc, delete_files=True)
         return None, time_limit_error(task)
 
@@ -1271,7 +1327,7 @@ def runtask(task, logfunc, slotid: int | None = None) -> tuple[Path | None, str 
             problem = clean_result_file(localresultfile, logfunc)
         except OSError as ex:
             # for example a full disk of this server
-            logfunc(f"ERROR: could not clean the result file, so the task will be retried: {ex}")
+            logfunc(f"ERROR: could not clean the result file, so the task gets a new attempt: {ex}")
             return None, None
         if problem:
             logfunc(f"ERROR: {problem}")
@@ -1387,9 +1443,6 @@ def notify_finished(task, logfunc) -> None:
         current = None
     if current is not None:
         task.callback_url = current.callback_url
-        # A user can turn the email off for this task only. The other tasks of its batch still need
-        # their email, and send_email_if_needed reads the value of each task from the database.
-        task.send_email = task.send_email or current.send_email
         task.user = current.user
 
     if task.callback_url:
@@ -1410,9 +1463,10 @@ def is_daily_limit_reply(message: bytes | str) -> bool:
 
 
 def is_too_large_reply(ex: Exception) -> bool:
-    """Return whether the mail server refused one email for its size.
+    """Return whether the mail server refused the sender address because the email is too large.
 
-    smtplib sends the size with the sender address. Thus this refusal can be an SMTPSenderRefused.
+    smtplib sends the size with the sender address, and the refusal is then an SMTPSenderRefused. A
+    refusal of the message data is an SMTPDataError; see email_refusal_is_permanent.
     """
     return isinstance(ex, smtplib.SMTPSenderRefused) and ex.smtp_code == MESSAGE_TOO_LARGE_CODE
 
@@ -1424,8 +1478,13 @@ class MailServerRefusal(Exception):  # noqa: N818
 def refuses_each_email(ex: Exception) -> bool:
     """Return True if the error concerns the mail server or the mail account, and not one email.
 
-    A time limit is not in this group: one large email on a slow line can reach it each time. An
-    email that is too large is not in this group either; see is_too_large_reply.
+    send_result_email raises MailServerRefusal for each error of the connection step: no connection,
+    a time limit, a refused greeting, a refused TLS connection, or a refused login. That step has no
+    data of an email, so the next email gets the same error.
+
+    After that step, smtplib reports a time limit as SMTPServerDisconnected. That error is not in this
+    group, because one large email can get it each time. An email that is too large is not in this
+    group either; see is_too_large_reply.
     """
     if isinstance(ex, smtplib.SMTPRecipientsRefused):
         return any(is_daily_limit_reply(message) for _code, message in ex.recipients.values())
@@ -1434,45 +1493,59 @@ def refuses_each_email(ex: Exception) -> bool:
         return True
 
     return not is_too_large_reply(ex) and isinstance(
-        ex,
-        (
-            smtplib.SMTPAuthenticationError,
-            smtplib.SMTPSenderRefused,
-            smtplib.SMTPConnectError,
-            ConnectionRefusedError,
-            socket.gaierror,
-        ),
+        ex, (MailServerRefusal, smtplib.SMTPHeloError, smtplib.SMTPSenderRefused)
     )
 
 
 def email_refusal_is_permanent(ex: Exception) -> bool:
-    """Return True if the mail server refused the email with a permanent reply (a 5xx code).
+    """Return True if the mail server refused this one email with a permanent reply (a 5xx code).
 
     A new try of such an email gets the same refusal, and the maintenance tries each hour. Thus the
     batch keeps its marker. Examples are an address that does not exist and an email that is too large.
 
     Each other error gets a new try, because it can go away. Examples are:
 
-    - no connection, a time limit, or a closed connection;
+    - an error that concerns each email, also with a 5xx code; see refuses_each_email;
     - a temporary reply (a 4xx code);
-    - an attachment that went before the attachment step;
-    - the daily limit of the mail account, for which Gmail replies "550 5.4.5";
-    - an error of the configuration of this server: a refused login or a refused sender address.
+    - a connection that closed, or a time limit, during the send;
+    - an attachment that went before the attachment step.
     """
+    if refuses_each_email(ex):
+        return False
+
     if isinstance(ex, smtplib.SMTPRecipientsRefused):
-        if any(is_daily_limit_reply(message) for _code, message in ex.recipients.values()):
-            return False
         codes = [code for code, _message in ex.recipients.values()]
         return bool(codes) and all(500 <= code < 600 for code in codes)
 
-    if isinstance(ex, (smtplib.SMTPAuthenticationError, smtplib.SMTPSenderRefused)):
-        return is_too_large_reply(ex)
+    return isinstance(ex, smtplib.SMTPResponseException) and 500 <= ex.smtp_code < 600
 
-    return (
-        isinstance(ex, smtplib.SMTPResponseException)
-        and 500 <= ex.smtp_code < 600
-        and not is_daily_limit_reply(ex.smtp_error)
-    )
+
+def send_result_email(message: EmailMessage) -> None:
+    """Send the message, and raise MailServerRefusal if the connection step fails.
+
+    The connection step is separate from the send, because its errors concern each email. The classes
+    of the errors do not show the step: smtplib raises SMTPServerDisconnected in both steps.
+    """
+    try:
+        connection = mailers.default
+        connection.open()
+    except Exception as ex:
+        raise MailServerRefusal(str(ex)) from ex
+
+    with contextlib.closing(connection):
+        connection.send_messages([message])
+
+
+def remove_email_marker(taskids: t.Collection[int], logfunc: t.Callable[[t.Any], None]) -> None:
+    """Remove the email marker of the tasks, so that the maintenance sends their email.
+
+    An error of the database must not go out of this function: it would replace the SystemExit of a
+    stop signal, and the task runner would then continue.
+    """
+    try:
+        Task.objects.filter(id__in=taskids).update(email_sent=False)
+    except (DatabaseError, InterfaceError) as ex:
+        logfunc(f"ERROR: could not remove the email marker of the batch: {ex}")
 
 
 def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
@@ -1481,12 +1554,8 @@ def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
     Return True if this call sent the email. With `raise_refusal`, raise MailServerRefusal if the mail
     server refuses each email for now.
     """
-    if not task.send_email:
-        logfunc(f"Completed successfully ({task.user.username} did not request an email)")
-        return False
-
     if task.from_api:
-        logfunc("Requested email for an API-originated task (not sending email)")
+        logfunc("An API task gets no email")
         return False
 
     if not task.user.email:
@@ -1528,6 +1597,12 @@ def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
             taskdesclist.append(strtask)
             localresultfilelist.append(localresultfile)
 
+    # Not a test of task.send_email. The user can turn the email off for the last task of a batch, and
+    # the other tasks of the batch still need their email.
+    if not batchtaskids:
+        logfunc(f"Completed successfully ({task.user.username} did not request an email)")
+        return False
+
     if batchtasks_unfinished == 0:
         # Two tasks of one batch can finish in two slots at the same time. Each slot then finds
         # no unfinished task in the batch. The lock and the update below change rows for the first
@@ -1546,6 +1621,7 @@ def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
 
         # An error must not go out of this function with the marker set. In a slot process, it would
         # also end the process. In the maintenance, it would stop the emails of the other batches.
+        keepmarker = False
         try:
             logfunc(f"Sending email to {task.user.email} containing {batchtaskcount} tasks")
             message = EmailMessage(
@@ -1565,32 +1641,28 @@ def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
                         attach_size_mb += filesize_mb
                         message.attach_file(str(attachment))
 
-            message.send()
+            send_result_email(message)
+            keepmarker = True
         except Exception as ex:
-            if email_refusal_is_permanent(ex):
-                logfunc(
-                    f"ERROR: could not send email to {task.user.email}: {ex}. "
-                    "The refusal is permanent, so the task runner does not try again."
-                )
-                return False
-
+            keepmarker = email_refusal_is_permanent(ex)
             logfunc(
-                f"ERROR: could not send email to {task.user.email}: {ex}. The maintenance tries again within an hour."
+                f"ERROR: could not send email to {task.user.email}: {ex}. "
+                + (
+                    "The refusal is permanent, so the task runner does not try again."
+                    if keepmarker
+                    else "The maintenance tries again within an hour."
+                )
             )
-            # The maintenance sends the email of each finished batch with no marker; see
-            # send_pending_batch_emails.
-            try:
-                Task.objects.filter(id__in=markedids).update(email_sent=False)
-            except (DatabaseError, InterfaceError) as dbex:
-                logfunc(f"ERROR: could not remove the email marker of the batch: {dbex}")
             if raise_refusal and refuses_each_email(ex):
                 raise MailServerRefusal(str(ex)) from ex
             return False
-        except BaseException:
-            # A stop of the task runner during the maintenance; see handler. The server can have the
-            # email already. Then the user gets a second one, which is better than no email.
-            Task.objects.filter(id__in=markedids).update(email_sent=False)
-            raise
+        finally:
+            # Also after a stop of the task runner during the maintenance; see handler. The server can
+            # have the email already. Then the user gets a second one, which is better than no email.
+            # The maintenance sends the email of each finished batch with no marker; see
+            # send_pending_batch_emails.
+            if not keepmarker:
+                remove_email_marker(markedids, logfunc)
         return True
 
     logfunc(
@@ -1798,7 +1870,7 @@ def handler(signal_received, frame):
 
 
 class EndedAttempt(t.NamedTuple):
-    """An attempt whose slot process ended: the task, its user, and the seconds that it had the slot."""
+    """An attempt whose slot process ended: the task, its user, and the run time of the attempt in seconds."""
 
     taskid: int
     userid: int
@@ -1945,8 +2017,7 @@ class SlotClock(t.NamedTuple):
         The main loop can find the end of a slot process late: the maintenance blocks the loop
         for minutes. The slot process itself can wait for the database after the attempt. The time
         from the start to now is thus too long, and the slot process gives the time of the end.
-        That time is from the wall clock, because the values of time.perf_counter() of two
-        processes cannot be compared.
+        That time is from the wall clock, as `startedwall` is.
 
         The time from the start to now is the result for a process that did not write its end,
         which is a process that the system stopped. It is also the upper limit of the result,
@@ -2004,7 +2075,7 @@ def record_ended_attempts(attempts: list[EndedAttempt], logfunc=log_general) -> 
 def start_in_slot(task: Task, slotid: int, endedwall: t.Any = None) -> mp.Process:
     """Start the task in a slot, and return the process of the slot.
 
-    `endedwall` is the shared double of SlotClock, in which the process writes the time of its end.
+    `endedwall` is the shared double of SlotClock, in which the process writes the time of the end of the attempt.
 
     This function records the start before it makes the process. The queue order charges a user
     for each task in a slot (forcephot.queue.calculate_queue_positions), and the main loop can
@@ -2125,8 +2196,8 @@ def do_task(task, slotid: int, endedwall: t.Any = None) -> None:
 
     runtask_duration = time.perf_counter() - runtask_starttime
 
-    # The attempt ends here. The code below can wait for the database or for the mail server, and
-    # that time must not go into the usage of the user or into the run time of the task.
+    # The attempt ends here. The code below can wait for the database or for the mail server. The
+    # usage of the user and the run time of the task must not contain that wait.
     ended = dt.datetime.now(dt.UTC)
     if endedwall is not None:
         endedwall.value = ended.timestamp()
@@ -2174,7 +2245,7 @@ def do_task(task, slotid: int, endedwall: t.Any = None) -> None:
             # the task up again, so a task that fails while the remote host is down completes
             # when the host is back. The slot becomes free at once: the wait before the next
             # attempt is in Task.retry_after, and a task that waits there uses no slot.
-            # An attempt that reached its time limit gives an error message, so it does not come here.
+            # A program that reached its time limit gives an error message, so it does not come here.
             waittime = taskqueue.retry_wait_seconds(task.attempt_count)
             logfunc(
                 "ERROR: Task was not completed successfully. "
@@ -2496,7 +2567,7 @@ def do_maintenance(heartbeat: t.Callable[[], None] | None = None):
     # after the sweeps, because a sweep can delete the last unfinished task of a batch
     def send_batch_emails() -> None:
         batches = send_pending_batch_emails(logfunc=logfunc, heartbeat=heartbeat)
-        logfunc(f"Sent the email of {batches} batches whose last unfinished task went before it finished")
+        logfunc(f"Sent the email of {batches} finished batches that had no email")
 
     run_step("send_pending_batch_emails", send_batch_emails)
 

@@ -169,12 +169,12 @@ def validate_callback_url(url: str) -> str:
         raise CallbackUrlError(msg)
 
     # http.client writes the request line in ASCII, so a request with a different character in its
-    # path always fails. A host name with such a character gives a Host header that is not valid, and
-    # some servers refuse it.
+    # path always fails. With such a character in the host name, the request fails, or its Host header
+    # is not valid and some servers refuse it.
     if not url.isascii():
         msg = (
-            "callback_url must contain only ASCII characters. Write an international host name in its xn-- form,"
-            " and percent-encode the other characters."
+            "callback_url must contain only ASCII characters. Write an international host name in its xn-- form."
+            " Percent-encode the other characters."
         )
         raise CallbackUrlError(msg)
 

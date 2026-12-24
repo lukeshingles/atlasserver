@@ -401,14 +401,12 @@ class Task(models.Model):
         return self._imagerequest_cache
 
     def _imagerequest_task(self) -> Task | None:
-        """Return the image request that this task reports, or None if it has none."""
-        live = self.live_imagerequests()
+        """Return the image request that this task reports, or None if it has none.
 
-        return live[0] if live else None
-
-    def live_imagerequest_ids(self) -> list[int]:
-        """Return the ids of the image requests that still read this task's data file."""
-        return [imagerequest.id for imagerequest in self.live_imagerequests()]
+        A request that finished with an error has no images, and nothing runs for it. Thus it does
+        not count here, and the user can request the images again. Its own row shows the error.
+        """
+        return next((child for child in self.live_imagerequests() if not (child.finished() and child.error_msg)), None)
 
     @property
     def imagerequest_task_id(self) -> int | None:

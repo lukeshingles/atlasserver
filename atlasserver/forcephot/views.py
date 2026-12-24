@@ -761,8 +761,9 @@ class RequestImages(APIView):
             self.check_object_permissions(request, parent_task)
 
             # one live image request per task: a second is the same request again, and the queue
-            # page offers the button only while there is none
-            if parent_task.live_imagerequest_ids():
+            # page offers the button only while there is none. A request that finished with an
+            # error does not count; see Task._imagerequest_task
+            if parent_task.imagerequest_task_id is not None:
                 return JsonResponse(
                     {"non_field_errors": "An image request for this task is already queued."}, status=409
                 )

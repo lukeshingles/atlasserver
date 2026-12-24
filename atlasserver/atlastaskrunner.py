@@ -196,6 +196,12 @@ def start() -> None:
     if taskrunner_session_exists():
         print("atlastaskrunner tmux session already exists")
     else:
+        if (supervisor := running_supervisor()) is not None:
+            # The new supervisor finds the pid file of this one and ends at once.
+            print(f"ERROR: the old task runner still stops (supervisor process {supervisor.pid}).")
+            print("Wait for its end, and then run this command again.")
+            sys.exit(1)
+
         print("Starting atlastaskrunner tmux session")
         if TASKRUNNER_PIDFILE.is_file():
             pid = read_pidfile(TASKRUNNER_PIDFILE)
