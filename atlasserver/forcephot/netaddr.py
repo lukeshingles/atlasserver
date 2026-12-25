@@ -27,6 +27,28 @@ def address_is_public(address: str | ipaddress.IPv4Address | ipaddress.IPv6Addre
     return ip.is_global and not ip.is_multicast
 
 
+def budget_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    """Return the part of an address that one client cannot change, as the key of a limit.
+
+    A provider gives a whole /64 network to one IPv6 customer. Thus a client can use a new address
+    of its network for each request, and a limit for one address does not apply to it. An IPv6 form
+    of an IPv4 address is the IPv4 address.
+    """
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network((int(address), 64), strict=False))
+    return str(address)
+
+
+def budget_ident(ident: str) -> str:
+    """Return budget_address of an address in text form. A text that is not an address does not change."""
+    try:
+        return budget_address(ipaddress.ip_address(_unbracket(ident)))
+    except ValueError:
+        return ident
+
+
 def _unbracket(hop: str) -> str:
     """Return an X-Forwarded-For entry with any [addr]:port wrapper removed.
 

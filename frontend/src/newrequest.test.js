@@ -204,6 +204,81 @@ describe('NewRequest', () => {
         assert.deepEqual(global.newtaskids, [7]);
     });
 
+    test('a value that changed during the request stays after its success', async () => {
+        let answer;
+        global.fetch = () => new Promise((resolve) => { answer = resolve; });
+        window.localStorage.setItem('radeclist', '150.0 20.0');
+        window.localStorage.setItem('comment', 'first request');
+        const { container } = await renderForm();
+
+        container.querySelector('#newrequest').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+        await flush();
+        await setValue(container.querySelector('#id_radeclist'), '151.0 21.0');
+        answer({ status: 201, json: () => Promise.resolve([{ id: 7 }]) });
+        await flush(50);
+
+        assert.equal(container.querySelector('#id_radeclist').value, '151.0 21.0');
+        assert.equal(window.localStorage.getItem('radeclist'), '151.0 21.0');
+        assert.equal(container.querySelector('#id_comment').value, '', 'an unchanged field is cleared');
+        assert.equal(window.localStorage.getItem('comment'), null);
+    });
+
+    test('the fields of one group stay together if one of them changed during the request', async () => {
+        let answer;
+        global.fetch = () => new Promise((resolve) => { answer = resolve; });
+        window.localStorage.setItem('radeclist', '150.0 20.0');
+        window.localStorage.setItem('enable_propermotion', 'true');
+        window.localStorage.setItem('radec_epoch_year', '2015.5');
+        window.localStorage.setItem('propermotion_ra', '100');
+        window.localStorage.setItem('mjd_min', '58000');
+        window.localStorage.setItem('mjd_max', '58100');
+        const { container } = await renderForm();
+
+        container.querySelector('#newrequest').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+        await flush();
+        await setValue(container.querySelector('#id_propermotion_ra'), '250');
+        await setValue(container.querySelector('#id_mjd_min'), '58050');
+        answer({ status: 201, json: () => Promise.resolve([{ id: 7 }]) });
+        await flush(50);
+
+        // without the checkbox, the form hides the new proper motion and the next request has none
+        assert.equal(container.querySelector('#propermotion_checkboxdiv input').checked, true);
+        assert.equal(container.querySelector('#id_propermotion_ra').value, '250');
+        assert.equal(container.querySelector('#id_radec_epoch_year').value, '2015.5');
+        // without the maximum, the next request goes to the present day
+        assert.equal(container.querySelector('#id_mjd_min').value, '58050');
+        assert.equal(container.querySelector('#id_mjd_max').value, '58100');
+        assert.equal(container.querySelector('#id_radeclist').value, '', 'an unchanged field is cleared');
+    });
+
+    test('a group with no change is cleared', async () => {
+        global.fetch = () => jsonResponse(201, [{ id: 7 }]);
+        window.localStorage.setItem('radeclist', '150.0 20.0');
+        window.localStorage.setItem('enable_propermotion', 'true');
+        window.localStorage.setItem('mjd_max', '58100');
+        const { container } = await renderForm();
+
+        container.querySelector('#newrequest').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+        await flush(50);
+
+        assert.equal(container.querySelector('#propermotion_checkboxdiv input').checked, false);
+        assert.equal(container.querySelector('#id_mjd_max').value, '');
+    });
+
+    test('only a refused login gives the advice to log in again', async () => {
+        for (const [status, advice] of [[401, true], [403, true], [429, false], [500, false]]) {
+            global.fetch = () => jsonResponse(status, {});
+            const { container } = await renderForm();
+
+            container.querySelector('#newrequest').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+            await flush(50);
+
+            const message = container.querySelector('p.errors').textContent;
+            assert.ok(message.includes('HTTP ' + status), message);
+            assert.equal(message.includes('log in again'), advice, message);
+        }
+    });
+
     test('a network failure is reported rather than silently dropped', async () => {
         global.fetch = () => Promise.reject(new Error('offline'));
         const { container } = await renderForm();

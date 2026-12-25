@@ -19,6 +19,8 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.throttling import SimpleRateThrottle
 
 from atlasserver.forcephot.locks import hold_lock
+from atlasserver.forcephot.netaddr import budget_address
+from atlasserver.forcephot.netaddr import budget_ident
 from atlasserver.forcephot.netaddr import client_ip
 
 if t.TYPE_CHECKING:
@@ -45,9 +47,12 @@ def window_lock_name(cachekey: str) -> str:
 def client_key(request: t.Any) -> str:
     """Return the hash of the client address of a request, for a cache key.
 
-    A hash, because the cache keys appear in file names.
+    A hash, because the cache keys appear in file names. The IPv6 addresses of one network have one
+    key; see netaddr.budget_address.
     """
-    return hashlib.sha256(str(client_ip(request)).encode()).hexdigest()
+    address = client_ip(request)
+    key = "None" if address is None else budget_address(address)
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def count_in_window(cachekey: str, window_seconds: float, *, increment: bool = True) -> int:
@@ -92,6 +97,14 @@ def take_send_permit(cachekey: str, interval_seconds: float) -> bool:
     """
     with hold_lock(window_lock_name(cachekey)):
         return caches["throttle"].add(cachekey, True, timeout=interval_seconds)
+
+
+def release_send_permit(cachekey: str) -> None:
+    """Give back the permit of take_send_permit after a mail that the server could not send.
+
+    Without this, the person gets no mail from a second request in the interval either.
+    """
+    caches["throttle"].delete(cachekey)
 
 
 # Failed password checks allowed from one address per window, at each door that signs a person
@@ -207,8 +220,16 @@ class ThrottledBasicAuthentication(BasicAuthentication):
 
         return "Token"
 
+    # The decorator with no names hides the local variables from an error report. This includes the
+    # functions below this one, until the next function that has the decorator. ModelBackend.authenticate
+    # has its own. The error mails contain no local variables; see LOGGING in settings.
     @override
-    @sensitive_variables("password")
+    @sensitive_variables()
+    def authenticate(self, request: Request) -> t.Any:
+        return super().authenticate(request)
+
+    @override
+    @sensitive_variables()
     def authenticate_credentials(self, userid: str, password: str, request: t.Any = None) -> t.Any:
         if request is not None and login_failures_exceeded(request):
             raise exceptions.Throttled(wait=LOGIN_FAILURE_WINDOW_SECONDS, detail=LOGIN_LIMIT_MESSAGE)
@@ -236,6 +257,11 @@ class ForcedPhotRateThrottle(ScopedRateThrottle):
     # allow_request() sets these, because ScopedRateThrottle.__init__ does not
     num_requests: int | None
     duration: int | None
+
+    @override
+    def get_ident(self, request: Request) -> str:
+        """Return the client address of an anonymous request; see netaddr.budget_address."""
+        return budget_ident(super().get_ident(request) or "")
 
     @override
     def allow_request(self, request: Request, view: APIView) -> bool:

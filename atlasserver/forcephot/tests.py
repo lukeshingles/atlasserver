@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import signal
+import smtplib
 import socket
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import threading
 import time
 import tomllib
 import typing as t
+import unittest
 import urllib.error
 import urllib.parse
 from multiprocessing import Process
@@ -37,6 +39,7 @@ from django.contrib import admin
 # the project uses the default user model, and the concrete class is needed for typing
 from django.contrib.admin.models import CHANGE
 from django.contrib.admin.models import LogEntry
+from django.contrib.auth.hashers import PBKDF2PasswordHasher
 from django.contrib.auth.models import Group
 from django.contrib.auth.models import Permission
 from django.contrib.auth.models import User
@@ -55,15 +58,18 @@ from django.test import RequestFactory
 from django.test import SimpleTestCase
 from django.test import TestCase
 from django.test import TransactionTestCase
+from django.test.client import MULTIPART_CONTENT
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve
 from django.urls import reverse
 from django.utils import formats
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
+from rest_framework.request import Request
 from rest_framework.serializers import ValidationError
 
 from atlasserver import atlastaskrunner
+from atlasserver.errorreports import ErrorMailHandler
 from atlasserver.forcephot import admin as forcephotadmin
 from atlasserver.forcephot import locks
 from atlasserver.forcephot import misc
@@ -428,6 +434,28 @@ class FairShareQueueTests(TestCase):
         assert removed == 1, removed
         assert set(Task.objects.values_list("pk", flat=True)) == {tasks[1].pk, tasks[2].pk}
 
+    def test_the_maintenance_continues_after_a_task_whose_files_cannot_be_deleted(self) -> None:
+        tasks = self.add_queued(self.light, 3)
+        User.objects.filter(pk=self.light.pk).update(is_active=False)
+        real = Task.delete_result_files
+
+        def delete_files(task: Task, **kwargs: t.Any) -> None:
+            if task.pk == tasks[0].pk:
+                raise PermissionError(13, "Permission denied")
+            real(task, **kwargs)
+
+        messages: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            override_settings(STATIC_ROOT=tmpdir),
+            mock.patch.object(Task, "delete_result_files", autospec=True, side_effect=delete_files),
+        ):
+            removed = taskrunner_main.remove_tasks_of_inactive_users(logfunc=messages.append)
+
+        assert removed == 2, removed
+        assert set(Task.objects.values_list("pk", flat=True)) == {tasks[0].pk}
+        assert any(f"files of task {tasks[0].pk}" in line for line in messages), messages
+
     def test_a_slot_process_sends_no_notification_for_a_task_whose_row_is_gone(self) -> None:
         task = self.add_queued(self.light, 1)[0]
         copy = Task.objects.get(pk=task.pk)
@@ -665,6 +693,18 @@ class FairShareQueueTests(TestCase):
         assert sum(record.tasks for record in records) == 1
         assert abs(sum(record.seconds for record in records) - 100.0) < 1e-6, records
 
+    def test_a_delete_with_an_old_instance_archives_a_task_that_finished(self) -> None:
+        # the statistics count the finished tasks, also the tasks that a user deleted
+        (task,) = self.add_queued(self.light, 1)
+        old = Task.objects.get(pk=task.pk)
+        taskrunner_main.mark_finished(task, error_msg=None)
+
+        old.delete()
+
+        row = Task.objects.get(pk=task.pk)
+        assert row.is_archived
+        assert row.finishtimestamp == task.finishtimestamp
+
     def test_a_deleted_task_with_no_attempt_leaves_no_row(self) -> None:
         queued, finished = self.add_queued(self.light, 2)
         with mock.patch.object(taskrunner_main, "log_general"):
@@ -819,6 +859,37 @@ class FairShareQueueTests(TestCase):
 
         assert raised
         assert before <= Shared.value <= time.time()
+
+    def test_the_wait_for_the_database_is_not_run_time(self) -> None:
+        class Shared:
+            value = 0.0
+
+        task = self.add_queued(self.light, 1)[0]
+        real = taskrunner_main.mark_finished
+        finishes: list[tuple[float, dt.datetime]] = []
+
+        def finish(task: Task, error_msg: str | None, ended: dt.datetime) -> bool:
+            finishes.append((Shared.value, ended))
+            # the database was away for one hour after the attempt
+            return real(task, error_msg, ended=ended - dt.timedelta(hours=1))
+
+        with (
+            mock.patch.object(taskrunner_main, "runtask", return_value=(None, "No data returned")),
+            mock.patch.object(taskrunner_main, "log_general"),
+            mock.patch.object(taskrunner_main, "notify_finished"),
+            mock.patch.object(taskrunner_main, "mark_finished", side_effect=finish),
+        ):
+            taskrunner_main.run_slot(task, slotid=0, endedwall=Shared)
+
+        assert len(finishes) == 1, finishes
+        endedwall, ended = finishes[0]
+        assert endedwall == ended.timestamp(), "the slot has no end time before the write to the database"
+        assert Shared.value == endedwall, "the end of the slot process replaced the end of the attempt"
+        task.refresh_from_db()
+        assert task.finishtimestamp == (ended - dt.timedelta(hours=1)).replace(microsecond=0)
+        # the ETag of the task list needs the time of the write
+        assert task.task_modified_datetime is not None
+        assert task.task_modified_datetime >= ended
 
     def test_a_slot_waits_after_a_failed_ssh_connection_and_after_its_end_time(self) -> None:
         # sc01 refused the sessions after a restart, and one slot then failed 20 tasks in 40
@@ -2859,6 +2930,63 @@ class SplitRaDecListTests(TestCase):
     def test_non_string_radeclist_is_rejected(self) -> None:
         assert splitradeclist_rejects({"radeclist": ["10.0 20.0"]})
 
+    def test_a_value_with_no_seconds_is_refused(self) -> None:
+        # astrocalc takes the decimal point as a separator, and reads 12:30.5 as 12 h 30 min 5 s
+        for line in ("12:30.5 +45:30.5", "12:30:05 +45:30.5", "12:30.5 45.5", "12h30.5s 45.5", "1.50:30 45.5"):
+            assert splitradeclist_rejects({"radeclist": line}), line
+            ra, dec = line.split()
+            assert splitradeclist_rejects({"ra": ra, "dec": dec, "radeclist": ""}), line
+
+    def test_the_sexagesimal_forms_are_read(self) -> None:
+        for line in (
+            "12:30:05.5 +45:30:05.5",
+            "12h30m05.5s,+45d30m05.5",
+            "12 30 05.5 +45 30 05.5",
+            "12 30 05.5, 45 30 05.5",
+        ):
+            row = splitradeclist({"radeclist": line})[0]
+            assert abs(row["ra"] - 187.522917) < 1e-5, (line, row)
+            assert abs(row["dec"] - 45.501528) < 1e-5, (line, row)
+        assert splitradeclist({"radeclist": "0:00:00 -00:30:00"})[0]["dec"] == -0.5
+
+    def test_dots_can_separate_the_three_numbers(self) -> None:
+        for line in ("12:34:56.78 +05.12.34.5", "12.34.56.78 +05.12.34.5"):
+            row = splitradeclist({"radeclist": line})[0]
+            assert abs(row["ra"] - 188.736583) < 1e-5, (line, row)
+            assert abs(row["dec"] - 5.209583) < 1e-5, (line, row)
+        # this can also be 12 h 34.5 min
+        assert splitradeclist_rejects({"radeclist": "12.34.5 +05:12:34"})
+
+    def test_a_sign_between_the_numbers_is_refused(self) -> None:
+        # astrocalc ignores this sign, and the first line then gives Dec +5.39
+        for line in ("187,5 -23 30", "10.0 5:-12:34", "10.0 5:+12:34", "10.0 5:\u221212:34"):
+            assert splitradeclist_rejects({"radeclist": line}), line
+        # text from a document can have a different dash, and a hyphen can have no space before it
+        for dash in ("\u2010", "\u2011", "\u2014"):
+            assert splitradeclist_rejects({"radeclist": f"187,5 {dash}23 30"}), dash
+        assert splitradeclist_rejects({"radeclist": "187,5-23 30"})
+        row = splitradeclist({"radeclist": "12-34-56 -05-12-34"})[0]
+        assert abs(row["dec"] + 5.209444) < 1e-5, row
+
+    def test_the_poles_are_valid_and_a_value_out_of_range_is_not(self) -> None:
+        assert [row["dec"] for row in splitradeclist({"radeclist": "10.0 90\n10.0 -90.0"})] == [90.0, -90.0]
+        assert splitradeclist({"ra": 1.0, "dec": -90, "radeclist": ""})[0]["dec"] == -90.0
+        for line in ("10.0 90.1", "360.1 10.0", "-1 10.0", "nan 10.0", "10.0 inf", "25:00:00 10.0"):
+            assert splitradeclist_rejects({"radeclist": line}), line
+
+    def test_a_value_that_no_response_can_contain_gives_a_validation_error(self) -> None:
+        self.client.force_login(User.objects.create_user(username="odd", email="odd@example.com"))
+        for body in (
+            '{"radeclist": "\\ud800 10.0"}',
+            '{"ra": "\\ud800", "dec": 1.0, "radeclist": ""}',
+            '{"ra": 1' + "0" * 400 + ', "dec": 1.0, "radeclist": ""}',
+            '{"ra": [1], "dec": {}, "radeclist": ""}',
+        ):
+            response = self.client.post(
+                reverse("task-list"), body, content_type="application/json", headers={"accept": "application/json"}
+            )
+            assert response.status_code == 400, (body[:40], response.status_code)
+
     def test_zero_ra_and_dec_fields_are_kept(self) -> None:
         datalist = splitradeclist({"ra": 0.0, "dec": 0.0, "radeclist": "10.0 20.0"})
         assert len(datalist) == 2
@@ -2892,9 +3020,9 @@ class PaginationTests(TestCase):
         assert len(self.get_json(reverse("task-list"), pagesize=20)["results"]) == 20
 
     def test_walking_backwards_with_tied_ordering_values(self) -> None:
-        # tasks from one radeclist submission share a timestamp, so paging back under
-        # ?ordering=timestamp exercises offset cursors: the pk tiebreaker keeps tied rows in a
-        # deterministic order, and the position arithmetic must count the offset correctly
+        # Tasks from one radeclist submission share a timestamp. Thus a page boundary under
+        # ?ordering=timestamp is between tied rows. The pk tiebreaker keeps them in a deterministic
+        # order, and the cursor has the id of the boundary.
         Task.objects.all().delete()
         now = timezone.now()
         for batch in range(3):
@@ -2910,7 +3038,7 @@ class PaginationTests(TestCase):
             page = self.get_json(page["next"])
             pages.append(page)
         for forwardpage in pages:
-            # forward positions must count the offset cursors that tied values produce
+            # forward positions must count the tied rows of the earlier pages
             assert forwardpage["pagefirsttaskposition"] == len(allids), (forwardpage["pagefirsttaskposition"], allids)
             allids.extend(row["id"] for row in forwardpage["results"])
         assert len(allids) == 27
@@ -2928,6 +3056,54 @@ class PaginationTests(TestCase):
             assert page["pagefirsttaskposition"] == startpos, (page["pagefirsttaskposition"], startpos)
 
         assert page["results"][0]["id"] == allids[0], "the backward walk must reach the first page"
+
+    def test_each_previous_link_gives_the_page_directly_before(self) -> None:
+        # one submission has one timestamp, and here its tasks are on more than one page
+        Task.objects.all().delete()
+        now = timezone.now()
+        for batch, size in enumerate((2, 9, 1, 7)):
+            for _ in range(size):
+                Task.objects.create(user=self.user, ra=1.0, dec=2.0, timestamp=now + dt.timedelta(minutes=batch))
+        self.client.force_login(self.user)
+
+        for ordering in ("timestamp", "-timestamp", "timestamp,-id", "-timestamp,id", "id", "-id"):
+            page = self.get_json(reverse("task-list"), pagesize=4, ordering=ordering)
+            pages = [page]
+            while page["next"]:
+                page = self.get_json(page["next"])
+                pages.append(page)
+            allids = [row["id"] for forwardpage in pages for row in forwardpage["results"]]
+            assert len(allids) == len(set(allids)) == 19, (ordering, allids)
+            assert len(pages) == 5, ordering
+
+            for number, forwardpage in reversed(list(enumerate(pages))[1:]):
+                back = self.get_json(forwardpage["previous"])
+                assert back["results"] == pages[number - 1]["results"], (ordering, number)
+                assert back["pagefirsttaskposition"] == 4 * (number - 1), (ordering, number)
+                assert self.get_json(back["next"])["results"] == forwardpage["results"], (ordering, number)
+            assert pages[0]["previous"] is None
+
+    def test_a_cursor_with_an_invalid_id_is_not_found(self) -> None:
+        self.client.force_login(self.user)
+        for position in ("2026-01-01 00:00:00+00:00|x", "x|1", "|", "2026-01-01 00:00:00+00:00|" + "9" * 5000):
+            cursor = base64.b64encode(urllib.parse.urlencode({"p": position}).encode()).decode()
+            response = self.client.get(
+                reverse("task-list"),
+                {"ordering": "timestamp", "cursor": cursor},
+                headers={"accept": "application/json"},
+            )
+            assert response.status_code == 404, (position[:40], response.status_code)
+
+    def test_a_cursor_with_no_id_is_valid(self) -> None:
+        # a cursor of an earlier release has only the timestamp
+        self.client.force_login(self.user)
+        third = Task.objects.order_by("timestamp")[2]
+        cursor = base64.b64encode(urllib.parse.urlencode({"p": str(third.timestamp)}).encode()).decode()
+
+        page = self.get_json(reverse("task-list"), ordering="timestamp", cursor=cursor)
+
+        assert page["pagefirsttaskposition"] == 3
+        assert page["results"][0]["id"] == third.id + 1
 
     def test_second_page_with_timestamp_ordering(self) -> None:
         # ordering is not necessarily by id, and the page position used to be counted with
@@ -3187,6 +3363,29 @@ class TaskListEtagTests(TestCase):
         assert self.get_list(etag=listetag).status_code == 200
         detail = self.client.get(detailurl, HTTP_ACCEPT="application/json", HTTP_IF_NONE_MATCH=detailetag)
         assert detail.status_code == 200, detail.status_code
+
+    def test_the_delete_of_a_parent_of_another_user_invalidates_the_etag(self) -> None:
+        # the row of an image request of a staff user has a link to the parent, until its owner deletes it
+        parent = Task.objects.create(user=self.other, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        Task.objects.create(user=self.user, ra=1.0, dec=2.0, request_type="IMGZIP", parent_task=parent)
+        first = self.get_list()
+        assert first.json()["results"][0]["parent_task_url"]
+
+        parent.is_archived = True
+        parent.save()
+
+        second = self.get_list(etag=first["ETag"])
+        assert second.status_code == 200, second.status_code
+        assert not second.json()["results"][0]["parent_task_url"]
+
+    def test_the_browsable_api_has_no_etag(self) -> None:
+        # its page also shows the login state and the forms, which the tag does not include
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0)
+        for url in (reverse("task-list"), reverse("task-detail", args=[task.id])):
+            response = self.client.get(url, {"format": "api"}, HTTP_IF_NONE_MATCH="*")
+
+            assert response.status_code == 200, (url, response.status_code)
+            assert "ETag" not in response, url
 
 
 class SiteOriginSettingTests(SimpleTestCase):
@@ -3873,6 +4072,17 @@ class UsageChartTickTests(SimpleTestCase):
 # the header line of a forced photometry result file. Module level because two unrelated test
 # classes build result files from it, and reaching across for another class's attribute made the
 # coupling invisible to a reader of either one.
+def setUpModule() -> None:
+    """Send the log and the status file of the task runner to a temporary directory.
+
+    Each page reads the status file. A task runner in the same checkout writes it, with the ids of
+    its own tasks, and the ids of the test database are the same numbers.
+    """
+    logdir = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
+    unittest.enterModuleContext(mock.patch.object(runnerstatus, "LOG_DIR", logdir))
+    unittest.enterModuleContext(mock.patch.object(runnerstatus, "STATUS_PATH", logdir / "taskrunner_status.json"))
+
+
 RESULTFILE_HEADER = "###MJD m dm uJy duJy F err chi/N RA Dec x y maj min phi apfit mag5sig Sky Obs"
 # one row the plot view keeps: duJy is under its 4000 limit and chi/N under its 100
 RESULTFILE_DATAROW = "59000.0 19.0 0.1 100 10 o 0 1.0 1.0 2.0 0 0 0 0 0 0 20.0 0 x\n"
@@ -4543,6 +4753,34 @@ class RequestImagesTests(TestCase):
         assert "parent_task_id" not in body, "the error still asks for a field this serializer drops"
         assert not Task.objects.filter(request_type="IMGZIP").exists()
 
+    def test_a_failed_image_request_does_not_block_a_new_one(self) -> None:
+        parent = Task.objects.create(user=self.user, ra=1.0, dec=2.0, request_type="FP", finishtimestamp=timezone.now())
+        self.client.force_login(self.user)
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            tempfile.TemporaryDirectory() as inputsdir,
+            override_settings(STATIC_ROOT=tmpdir, TASK_INPUTS_DIR=Path(inputsdir)),
+        ):
+            prefix = Path(tmpdir, parent.localresultfileprefix())
+            prefix.parent.mkdir(parents=True, exist_ok=True)
+            prefix.with_suffix(".txt").write_text("observations")
+
+            assert self.client.post(reverse("requestimages", args=[parent.id])).status_code == 302
+            # a request that waits, and a request with images, are the one request of the task
+            assert self.client.post(reverse("requestimages", args=[parent.id])).status_code == 409
+            first = Task.objects.get(request_type="IMGZIP")
+            Task.objects.filter(pk=first.pk).update(finishtimestamp=timezone.now())
+            assert self.client.post(reverse("requestimages", args=[parent.id])).status_code == 409
+
+            Task.objects.filter(pk=first.pk).update(error_msg="The task reached the time limit")
+            detail = self.client.get(reverse("task-detail", args=[parent.id]), HTTP_ACCEPT="application/json").json()
+            assert detail["imagerequest_task_id"] is None, detail
+            assert detail["imagerequest_finished"] is None, detail
+            assert self.client.post(reverse("requestimages", args=[parent.id])).status_code == 302
+
+        assert Task.objects.filter(request_type="IMGZIP").count() == 2
+
     def test_an_image_request_takes_its_own_copy_of_the_data_file(self) -> None:
         # outside STATIC_ROOT, named for the request: the parent's file can then go whenever the
         # parent is deleted, and nothing a deleted task owned stays at a public path for it
@@ -5015,6 +5253,88 @@ class AdminBulkDeleteTests(TestCase):
         assert response.status_code == 403, response.status_code
 
 
+class DeleteOfMissingRowTests(TestCase):
+    """The maintenance can delete the row of a finished task after a request read the task."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="late", email="late@example.com", is_staff=True, is_superuser=True
+        )
+        self.client.force_login(self.user)
+        self.real = Task.delete
+
+    def make_task(self) -> Task:
+        return Task.objects.create(user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+
+    def row_goes_first(self, gone: Task) -> t.Any:
+        def delete(task: Task, *args: t.Any, **kwargs: t.Any) -> t.Any:
+            if task.pk == gone.pk:
+                Task.objects.filter(pk=gone.pk).delete()
+            return self.real(task, *args, **kwargs)
+
+        return mock.patch.object(Task, "delete", autospec=True, side_effect=delete)
+
+    def test_the_api_answers_that_the_task_is_gone(self) -> None:
+        task = self.make_task()
+        with self.row_goes_first(task):
+            response = self.client.delete(
+                reverse("task-detail", args=[task.id]), headers={"accept": "application/json"}
+            )
+
+        assert response.status_code == 204, response.status_code
+        assert not Task.objects.filter(pk=task.pk).exists()
+
+    def test_the_admin_action_deletes_the_other_tasks(self) -> None:
+        tasks = [self.make_task() for _ in range(3)]
+        with self.row_goes_first(tasks[1]):
+            response = self.client.post(
+                reverse("admin:forcephot_task_changelist"),
+                {"action": "delete_selected", "_selected_action": [task.id for task in tasks], "post": "yes"},
+            )
+
+        assert response.status_code == 302, response.status_code
+        assert not Task.live().exists()
+
+
+class AdminUserEmailTests(TestCase):
+    """The admin form of a user refuses the address of a different account; the index would raise."""
+
+    def setUp(self) -> None:
+        self.client.force_login(User.objects.create_superuser(username="root", email="root@example.com"))
+        self.user = User.objects.create_user(username="first", email="first@example.com")
+        User.objects.create_user(username="second", email="second@example.com")
+
+    def save(self, email: str) -> t.Any:
+        joined = self.user.date_joined
+        response = self.client.post(
+            reverse("admin:auth_user_change", args=[self.user.pk]),
+            {
+                "username": "first",
+                "email": email,
+                "is_active": "on",
+                "date_joined_0": f"{joined:%Y-%m-%d}",
+                "date_joined_1": f"{joined:%H:%M:%S}",
+            },
+        )
+        self.user.refresh_from_db()
+        return response
+
+    def test_the_address_of_a_different_account_is_refused(self) -> None:
+        for email in ("second@example.com", "Second@Example.com"):
+            response = self.save(email)
+
+            assert response.status_code == 200, response.status_code
+            assert "already exists" in response.content.decode()
+            assert self.user.email == "first@example.com"
+
+    def test_a_free_address_and_no_address_are_accepted(self) -> None:
+        for email in ("first@example.com", "FIRST@example.com", "new@example.com", ""):
+            response = self.save(email)
+
+            assert response.status_code == 302, response.content
+            assert self.user.email == email
+
+
 class AdminAddUsersToGroupTests(TestCase):
     """The changelist of the users has an action that adds the selected users to one group."""
 
@@ -5238,10 +5558,11 @@ class TaskRunnerPidFileTests(TestCase):
             pidfile.write_text("4242\n", encoding="utf-8")
             assert atlastaskrunner.read_pidfile(pidfile) == 4242
 
-    def start_with_pid_of(self, process: t.Any) -> tuple[Path, mock.Mock, bool]:
+    def start_with_pid_of(self, process: t.Any, results: list[t.Any] | None = None) -> tuple[Path, mock.Mock, bool]:
         """Run start() with a pid file that holds the pid of `process`.
 
         Return the pid file, the mock of run_command, and whether the pid file was there after the start.
+        `results` gets the last two also if start() ends the program.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
             pidfile = Path(tmpdir, "taskrunner.pid")
@@ -5252,7 +5573,11 @@ class TaskRunnerPidFileTests(TestCase):
                 mock.patch.object(atlastaskrunner, "run_command") as run,
                 mock.patch("builtins.print"),
             ):
-                atlastaskrunner.start()
+                try:
+                    atlastaskrunner.start()
+                finally:
+                    if results is not None:
+                        results += [run, pidfile.exists()]
             return pidfile, run, pidfile.exists()
 
     def test_a_pid_file_of_a_different_process_does_not_stop_a_start(self) -> None:
@@ -5269,9 +5594,19 @@ class TaskRunnerPidFileTests(TestCase):
             "/bin/bash",
             str(atlastaskrunner.ATLASSERVERPATH / "atlasserver" / "taskrunner" / "supervise_atlastaskrunner.sh"),
         ]
+        # the new supervisor finds this pid file and ends at once, so a start reports nothing true
         with mock.patch.object(atlastaskrunner.psutil, "Process", return_value=supervisor):
-            _pidfile, _run, kept = self.start_with_pid_of(supervisor)
+            results: list[t.Any] = []
+            try:
+                self.start_with_pid_of(supervisor, results)
+            except SystemExit as ex:
+                exitcode = ex.code
+            else:
+                exitcode = 0
 
+        assert exitcode == 1, exitcode
+        run, kept = results
+        assert not run.called, "a second supervisor started"
         assert kept, "the pid file of a running supervisor was removed"
 
     def test_a_pid_file_of_a_process_that_ended_or_cannot_be_read_is_removed(self) -> None:
@@ -5282,6 +5617,166 @@ class TaskRunnerPidFileTests(TestCase):
 
                 assert run.called
                 assert not kept, "the pid file was kept"
+
+
+class TaskRunnerStopTests(SimpleTestCase):
+    """`atlastaskrunner stop` with the real supervisor script, and a stand-in for main.py and tmux.
+
+    Two task runners that use one queue start the same tasks. Thus a restart waits for the end of
+    the old task runner.
+    """
+
+    # A task runner with one slot process. Each of them writes a file when it gets SIGINT.
+    RUNNER = """
+import signal, subprocess, sys, time
+from pathlib import Path
+
+here = Path(__file__).parent
+role = "slot" if len(sys.argv) > 1 else "runner"
+stopping = []
+signal.signal(signal.SIGINT, lambda *_args: stopping.append(1) if {stops} else None)
+if role == "runner":
+    slot = subprocess.Popen([sys.executable, __file__, "slot"])
+Path(here, role + ".started").touch()
+while not stopping:
+    time.sleep(0.05)
+Path(here, role + ".stopped").touch()
+if role == "runner":
+    slot.wait()
+"""
+
+    def start_supervisor(self, folder: Path, *, stops: bool) -> subprocess.Popen[bytes]:
+        """Start the supervisor with its files in the folder, and wait for its task runner."""
+        pidfile = Path(folder, "taskrunner.pid")
+        script = Path(atlastaskrunner.__file__).parent / "taskrunner" / atlastaskrunner.SUPERVISOR_SCRIPT
+        text = script.read_text(encoding="utf-8")
+        assert "pidfile=/tmp/atlasforced/taskrunner.pid" in text
+        copy = Path(folder, script.name)
+        copy.write_text(text.replace("/tmp/atlasforced/taskrunner.pid", str(pidfile)), encoding="utf-8")
+        Path(folder, "main.py").write_text(self.RUNNER.replace("{stops}", str(stops)), encoding="utf-8")
+        Path(folder, "logs").mkdir()
+        bindir = Path(folder, "bin")
+        bindir.mkdir()
+        Path(bindir, "tmux").write_text("#!/bin/sh\necho atlastaskrunner\n", encoding="utf-8")
+        Path(bindir, "tmux").chmod(0o755)
+        Path(bindir, "python3").symlink_to(sys.executable)
+
+        supervisor = subprocess.Popen(
+            ["bash", str(copy)],
+            env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "TMUX_PANE": "%0"},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(supervisor.wait)
+        self.addCleanup(supervisor.kill)
+        deadline = time.monotonic() + 20
+        while not (Path(folder, "runner.started").exists() and Path(folder, "slot.started").exists()):
+            assert time.monotonic() < deadline, "the stand-in for the task runner did not start"
+            time.sleep(0.05)
+        for process in atlastaskrunner.runner_processes(psutil.Process(supervisor.pid)):
+            self.addCleanup(self.kill, process)
+        return supervisor
+
+    @staticmethod
+    def kill(process: psutil.Process) -> None:
+        with contextlib.suppress(psutil.Error):
+            process.kill()
+
+    def stop(self, folder: Path, **limits: float) -> bool:
+        with contextlib.ExitStack() as stack:
+            for name, value in {
+                "TASKRUNNER_PIDFILE": Path(folder, "taskrunner.pid"),
+                "STOP_POLL_SECONDS": 0.05,
+                **limits,
+            }.items():
+                stack.enter_context(mock.patch.object(atlastaskrunner, name, value))
+            stack.enter_context(mock.patch.object(atlastaskrunner, "taskrunner_session_exists", return_value=False))
+            stack.enter_context(mock.patch("builtins.print"))
+            return atlastaskrunner.stop()
+
+    def test_a_stop_waits_for_the_task_runner_and_its_slots(self) -> None:
+        # there is no tmux session here, so no key of tmux can stop the task runner
+        with tempfile.TemporaryDirectory() as tmpdir:
+            supervisor = self.start_supervisor(Path(tmpdir), stops=True)
+
+            assert self.stop(Path(tmpdir), STOP_WAIT_SECONDS=20.0)
+
+            assert supervisor.wait(5) is not None
+            assert Path(tmpdir, "runner.stopped").exists()
+            assert Path(tmpdir, "slot.stopped").exists()
+            assert not Path(tmpdir, "taskrunner.pid").exists()
+
+    def test_a_stop_ends_a_task_runner_that_crashes_at_each_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            supervisor = self.start_supervisor(Path(tmpdir), stops=True)
+            starts = Path(tmpdir, "starts")
+            Path(tmpdir, "main.py").write_text(
+                f"open({str(starts)!r}, 'a').write('x')\nraise SystemExit(1)\n", encoding="utf-8"
+            )
+            for process in atlastaskrunner.runner_processes(psutil.Process(supervisor.pid)):
+                self.kill(process)
+            deadline = time.monotonic() + 20
+            while not starts.exists():
+                assert time.monotonic() < deadline, "the supervisor did not start the task runner again"
+                time.sleep(0.05)
+
+            begin = time.monotonic()
+            assert self.stop(Path(tmpdir), STOP_WAIT_SECONDS=20.0)
+
+            # the supervisor waits two seconds between two starts
+            assert time.monotonic() - begin < 10
+            assert supervisor.wait(5) is not None
+            assert not Path(tmpdir, "taskrunner.pid").exists()
+
+    def test_a_task_runner_that_does_not_stop_prevents_the_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.start_supervisor(Path(tmpdir), stops=False)
+
+            assert not self.stop(Path(tmpdir), STOP_WAIT_SECONDS=0.2, CLOSE_WAIT_SECONDS=0.2)
+            assert Path(tmpdir, "taskrunner.pid").exists(), "a second supervisor can start"
+
+        with (
+            mock.patch.object(atlastaskrunner, "stop", return_value=False),
+            mock.patch.object(atlastaskrunner, "start") as start,
+            mock.patch.object(sys, "argv", ["atlastaskrunner", "restart"]),
+            mock.patch("builtins.print"),
+        ):
+            try:
+                atlastaskrunner.main()
+            except SystemExit as ex:
+                exitcode = ex.code
+            else:
+                exitcode = 0
+        assert exitcode == 1, exitcode
+        start.assert_not_called()
+
+    def test_the_supervisor_keeps_the_pid_file_of_a_new_supervisor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            supervisor = self.start_supervisor(Path(tmpdir), stops=True)
+            pidfile = Path(tmpdir, "taskrunner.pid")
+            running = psutil.Process(supervisor.pid)
+            pidfile.write_text("4242\n", encoding="utf-8")
+
+            with mock.patch.object(atlastaskrunner, "STOP_WAIT_SECONDS", 20.0):
+                assert atlastaskrunner.interrupt_runner(running)
+
+            assert pidfile.read_text(encoding="utf-8") == "4242\n"
+
+    def test_the_supervisor_is_found_in_the_session_with_no_pid_file(self) -> None:
+        # the system can remove the old files in /tmp while the task runner runs
+        with tempfile.TemporaryDirectory() as tmpdir:
+            supervisor = self.start_supervisor(Path(tmpdir), stops=True)
+            with (
+                mock.patch.object(atlastaskrunner, "TASKRUNNER_PIDFILE", Path(tmpdir, "absent.pid")),
+                mock.patch.object(atlastaskrunner, "taskrunner_session_exists", return_value=True),
+                mock.patch.object(
+                    atlastaskrunner.subprocess, "run", return_value=mock.Mock(stdout=f"{supervisor.pid}\n")
+                ),
+            ):
+                found = atlastaskrunner.running_supervisor()
+
+        assert found is not None
+        assert found.pid == supervisor.pid
 
 
 class TaskCreateLimitTests(TestCase):
@@ -5529,6 +6024,7 @@ class ResultPlotDataTests(TestCase):
             response = self.client.get(reverse("resultplotdatajs", args=[task.id]))
             assert response.status_code == 200
             assert response.content == b""
+            assert "ETag" not in response, "a browser can keep the empty plot"
 
             # the view appends the minified plotting script from STATIC_ROOT, because the test
             # runner turns DEBUG off
@@ -5550,6 +6046,22 @@ class ResultPlotDataTests(TestCase):
                 content[:400]
             )
             assert '"ymin": 100.0, "ymax": 101.0,' in content, content[:400]
+
+    def test_each_filter_of_the_pdf_plot_is_in_the_interactive_plot(self) -> None:
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
+            resultfile = Path(tmpdir, f"{task.localresultfileprefix()}.txt")
+            resultfile.parent.mkdir(parents=True, exist_ok=True)
+            Path(tmpdir, "js").mkdir()
+            Path(tmpdir, "js", "lightcurveplotly.min.js").write_text("// plot script\n", encoding="utf-8")
+            rows = [self.datarow(index).replace(" o ", f" {band} ") for index, band in enumerate("cowI")]
+            resultfile.write_text("\n".join([RESULTFILE_HEADER, *rows]) + "\n", encoding="utf-8")
+
+            content = self.client.get(reverse("resultplotdatajs", args=[task.id])).content.decode()
+
+        for index, band in enumerate("cowI"):
+            assert f'"label": "{band}"' in content, band
+            assert f"[{59000.0 + index}," in content, band
 
     def test_a_point_fainter_than_the_image_depth_is_sent_as_an_upper_limit(self) -> None:
         """A limit carries the 5 sigma depth and no magnitude error, and keeps its measured flux.
@@ -5679,14 +6191,22 @@ class RemoteStopTests(TestCase):
         taskrunner_main._defer_stop = False  # noqa: SLF001
 
     def run_attempt(
-        self, *, cancelled: bool = False, stopping: bool = False, timed_out: bool = False, returncode: int = 0
+        self,
+        *,
+        cancelled: bool = False,
+        stopping: bool = False,
+        timed_out: bool = False,
+        returncode: int = 0,
+        stderr: str = "",
+        maxtime: float = 3600.0,
+        error: str | None = None,
     ) -> tuple[list[str], mock.Mock]:
         """Run runtask with a remote command that does not end, and return the ssh command and the stop mock."""
         proc = mock.MagicMock()
         if cancelled or stopping or timed_out:
             proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="ssh", timeout=1)
         else:
-            proc.communicate.return_value = ("", "")
+            proc.communicate.return_value = ("", stderr)
             proc.returncode = returncode
 
         with (
@@ -5700,12 +6220,16 @@ class RemoteStopTests(TestCase):
             mock.patch.object(taskrunner_main, "attempt_must_stop", return_value=stopping),
             mock.patch.object(taskrunner_main.os, "kill") as kill,
             mock.patch.object(taskrunner_main, "stop_remote_job") as stop,
-            # the local deadline is TASK_MAXTIME_SECONDS + 30, so this deadline is in the past
-            mock.patch.object(taskrunner_main, "TASK_MAXTIME_SECONDS", -31.0 if timed_out else 3600.0),
+            # the local time limit is some minutes after TASK_MAXTIME_SECONDS, so this one is in the past
+            mock.patch.object(taskrunner_main, "TASK_MAXTIME_SECONDS", -1000.0 if timed_out else maxtime),
         ):
             result = taskrunner_main.runtask(self.task, logfunc=lambda _msg: None, slotid=0)
 
-        assert result == (None, None), result
+        if error is None:
+            assert result == (None, None), result
+        else:
+            assert result[0] is None, result
+            assert error in str(result[1]), result
         if cancelled or stopping or timed_out:
             kill.assert_called_once_with(proc.pid, signal.SIGTERM)
         return popen.call_args.args[0], stop
@@ -5715,14 +6239,272 @@ class RemoteStopTests(TestCase):
 
         remote = command[-1]
         match = re.match(
-            r"echo \$\$ > (~/atlasserver/results/job\d+\.([0-9a-f]{32})\.pid); "
-            r"if \[ -e (~/atlasserver/results/stop\.job\d+\.\2) \]; then rm -f \1 \3; exit 143; fi; "
-            r"nice -n 19 timeout ",
+            r"echo \$\$ > (~/atlasserver/results/job\d+\.([0-9a-f]{32})\.pid); trap 'rm -f \1' EXIT; "
+            r"if \[ -e (~/atlasserver/results/stop\.job\d+\.\2) \]; then rm -f \3; exit 143; fi; "
+            r"\{ nice -n 19 timeout ",
             remote,
         )
         assert match is not None, remote
-        assert remote.endswith(f"; status=$?; rm -f {match.group(1)}; exit $status"), remote
+        assert remote.endswith("; status=$?; exit $status"), remote
         assert ";;" not in remote.replace(" ", ""), remote
+
+    def run_remote_command(
+        self, task: Task, script: str, **replaced: str
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        """Run the remote command of the task in a shell, with the shell script as the program of ATLAS.
+
+        `replaced` gives a shell script for each other program that the test replaces.
+
+        Return the result of the shell and the files that stay in the result directory.
+        """
+        self.task = task
+        command, _stop = self.run_attempt()
+        remote = re.sub(r"/atlas/bin/\w+\.sh", "atlasprogram", command[-1])
+
+        with tempfile.TemporaryDirectory() as home:
+            resultdir = Path(home, "atlasserver", "results")
+            resultdir.mkdir(parents=True)
+            bindir = Path(home, "bin")
+            bindir.mkdir()
+            # timeout gives the code of its command, and the image script always succeeds
+            programs = {"timeout": 'shift 2; "$@"', "uv": "touch ~/image-script-ran", "atlasprogram": script}
+            programs |= replaced
+            for name, body in programs.items():
+                Path(bindir, name).write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+                Path(bindir, name).chmod(0o755)
+
+            env = {**os.environ, "HOME": home, "PATH": f"{bindir}:{os.environ['PATH']}"}
+            result = subprocess.run(["bash", "-c", remote], env=env, capture_output=True, text=True, check=False)
+            left = {path.name: path.read_text(encoding="utf-8") for path in resultdir.iterdir() if path.is_file()}
+            if Path(home, "image-script-ran").exists():
+                left["image-script-ran"] = ""
+        return result, left
+
+    def test_the_remote_command_reports_a_program_that_did_not_complete(self) -> None:
+        # the exit code of a pipe is the code of its last command, so the code of the program needs a file
+        fp = self.task
+        assert fp.user is not None
+        stack = Task.objects.create(user=fp.user, mpc_name="Makemake", request_type="SSOSTACK", mjd_min=59000.0)
+        for task in (fp, stack):
+            for code, failed in (
+                *((code, False) for code in (0, 1, 123, 193, 255)),
+                *((code, True) for code in (124, 127, 137, 192)),
+            ):
+                with self.subTest(request_type=task.request_type, code=code):
+                    result, left = self.run_remote_command(task, f"echo 59000.1 5.0; exit {code}")
+
+                    assert (taskrunner_main.REMOTE_FAILED_MARKER in result.stderr) == failed, result.stderr
+                    assert (taskrunner_main.REMOTE_TIME_LIMIT_MARKER in result.stderr) == (code in {124, 137}), (
+                        result.stderr
+                    )
+                    assert ("image-script-ran" in left) == (not failed), left
+                    # the exit status for a lost connection is a different case; see runtask
+                    assert result.returncode != taskrunner_main.SSH_CONNECTION_FAILED
+                    assert (f"ended with exit code {code}" in result.stderr) == (code != 0), result.stderr
+                    left.pop("image-script-ran", None)
+                    # the pid file and the file of the exit code go
+                    assert left == {f"{taskrunner_main.jobfilename(task.id)}.txt": "59000.1 5.0\n"}, left
+
+    def test_a_result_that_the_remote_shell_cannot_write_is_not_complete(self) -> None:
+        for program in ("sort", "awk", "tee"):
+            with self.subTest(program=program):
+                result, _left = self.run_remote_command(
+                    self.task, "echo 59000.1 5.0", **{program: "cat > /dev/null; exit 1"}
+                )
+
+                assert taskrunner_main.REMOTE_FAILED_MARKER in result.stderr, result.stderr
+
+    def result_of_output(self, lines: list[str]) -> tuple[str | None, list[str], str]:
+        """Send these output lines of the program through the remote command and then the local check.
+
+        Return the error message of the task, the lines of the result file, and the remote stderr.
+        """
+        script = "\n".join(f"echo '{line}'" for line in lines)
+        result, left = self.run_remote_command(self.task, script)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir, "job00001.txt")
+            path.write_text(left[f"{taskrunner_main.jobfilename(self.task.id)}.txt"], encoding="utf-8")
+            problem = taskrunner_main.clean_result_file(path, lambda _msg: None)
+            return problem, path.read_text(encoding="utf-8").splitlines(), result.stderr
+
+    def test_the_remote_filter_and_the_local_check_agree(self) -> None:
+        header = RESULTFILE_HEADER
+        row = RESULTFILE_DATAROW.strip()
+        later = row.replace("59000.0", "59001.0", 1)
+        parse = "Could not parse the result file"
+        for extra, problem in (
+            # a line that starts with an MJD and is not a row must give the error
+            (f"{later} 7", parse),
+            ("59001.5WARNING: no header in image", parse),
+            ("59001.5 18.2", parse),
+            # diagnostic text does not, also if it starts with a number, a time stamp or #
+            ("5 images skipped", None),
+            ("2026-12-24 10:00:00 WARNING slow disk", None),
+            ("# 5 images were skipped", None),
+            ("plain text", None),
+        ):
+            with self.subTest(extra=extra):
+                found, lines, stderr = self.result_of_output([extra, header, row])
+
+                assert found == problem, (found, lines)
+                if problem is None:
+                    # the image script reads the remote file, so the header is its first line
+                    assert lines == [header, row], lines
+                    assert extra in stderr, stderr
+
+    def test_failure_text_with_no_header_stays_complete(self) -> None:
+        # one line with a number at its start is not photometry, and the text is not "no data"
+        lines = ["2026-12-24 10:00:00 ERROR: cannot read the image list", "psql: could not connect to server"]
+        found, left, _stderr = self.result_of_output(lines)
+
+        assert found == "Could not parse the result file", found
+        assert sorted(left) == sorted(lines), left
+
+    def test_a_stack_text_that_the_remote_shell_cannot_write_is_not_complete(self) -> None:
+        assert self.task.user is not None
+        stack = Task.objects.create(user=self.task.user, mpc_name="Makemake", request_type="SSOSTACK", mjd_min=59000.0)
+        result, _left = self.run_remote_command(stack, "echo no images", tee="cat > /dev/null; exit 1")
+
+        assert taskrunner_main.REMOTE_FAILED_MARKER in result.stderr, result.stderr
+
+    def test_a_slow_image_script_does_not_stop_the_task(self) -> None:
+        # timeout gives 124 for an image script at its limit
+        result, left = self.run_remote_command(self.task, "echo 59000.1 5.0", uv="exit 124")
+
+        assert taskrunner_main.REMOTE_FAILED_MARKER not in result.stderr, result.stderr
+        assert taskrunner_main.REMOTE_TIME_LIMIT_MARKER not in result.stderr, result.stderr
+        assert "The image script ended with exit code 124" in result.stderr, result.stderr
+        assert left == {f"{taskrunner_main.jobfilename(self.task.id)}.txt": "59000.1 5.0\n"}, left
+
+    def test_the_remote_result_file_has_no_diagnostic_line(self) -> None:
+        # the remote image script reads this file, and it takes each line as a row
+        header = "###MJD m dm uJy duJy"
+        script = f"echo 'one line of six words here'; echo '{header}'; echo '59001.5 1 2 3 4'; echo ' 59000.5 1 2 3 4'"
+        result, left = self.run_remote_command(self.task, script)
+
+        name = f"{taskrunner_main.jobfilename(self.task.id)}.txt"
+        lines = left[name].splitlines()
+        assert sorted(lines) == sorted([header, " 59000.5 1 2 3 4", "59001.5 1 2 3 4"]), lines
+        assert lines.index(" 59000.5 1 2 3 4") < lines.index("59001.5 1 2 3 4"), lines
+        assert "one line of six words here" in result.stderr, result.stderr
+        assert taskrunner_main.REMOTE_FAILED_MARKER not in result.stderr, result.stderr
+
+        # the text is the only sign of the cause if there is no number
+        _result, left = self.run_remote_command(self.task, "echo 'no access to the images'; echo 'second line'")
+        assert sorted(left[name].splitlines()) == ["no access to the images", "second line"], left
+
+    def test_a_task_at_the_time_limit_finishes_with_an_error(self) -> None:
+        # a new attempt needs the same time, so the task would never finish
+        stderr = f"{taskrunner_main.REMOTE_TIME_LIMIT_MARKER}\n{taskrunner_main.REMOTE_FAILED_MARKER}\n"
+        fp = self.task
+        imagerequest = fp.new_imagerequest(user=fp.user, from_api=False)
+        imagerequest.save()
+
+        _command, stop = self.run_attempt(
+            returncode=1, stderr=stderr, maxtime=0.0, error="Request a shorter MJD range."
+        )
+        assert stop.call_args.kwargs == {"delete_files": True}, stop.call_args
+        # the program can give this code for a time limit of its own, long before the limit of the task
+        self.run_attempt(returncode=1, stderr=stderr)
+
+        self.task = imagerequest
+        inputfile = imagerequest.inputfile()
+        inputfile.parent.mkdir(parents=True, exist_ok=True)
+        inputfile.write_text("###MJD uJy\n59000.1 5.0\n", encoding="utf-8")
+        self.addCleanup(inputfile.unlink, missing_ok=True)
+        code = taskrunner_main.REMOTE_TIME_LIMIT_CODE
+        self.run_attempt(returncode=code, maxtime=0.0, error="has no result.")
+        assert "MJD" not in taskrunner_main.time_limit_error(imagerequest)
+        self.run_attempt(returncode=code)
+
+    def test_the_time_limit_error_names_the_limit(self) -> None:
+        assert taskrunner_main.time_limit_error(self.task).startswith("The task reached the time limit of 4 hours")
+
+    def test_a_program_that_did_not_complete_gives_a_new_attempt(self) -> None:
+        # a program that a signal stopped can leave a part of the light curve
+        proc = mock.MagicMock(returncode=1)
+        proc.communicate.return_value = ("59000.1 5.0\n", f"{taskrunner_main.REMOTE_FAILED_MARKER}\n")
+        logged: list[str] = []
+        with (
+            mock.patch.object(taskrunner_main, "ssh_options", return_value=self.sshoptions),
+            mock.patch.object(taskrunner_main, "open_ssh_master", return_value=True),
+            mock.patch("subprocess.Popen", return_value=proc),
+            mock.patch.object(taskrunner_main, "download_task_files") as download,
+        ):
+            result = taskrunner_main.runtask(self.task, logfunc=logged.append, slotid=0)
+
+        assert result == (None, None), result
+        download.assert_not_called()
+        assert any("did not complete" in line for line in logged), logged
+
+    def test_a_database_error_after_the_remote_command_keeps_the_result(self) -> None:
+        proc = mock.MagicMock(returncode=0)
+        proc.communicate.return_value = ("", "")
+        with (
+            mock.patch.object(taskrunner_main, "ssh_options", return_value=self.sshoptions),
+            mock.patch.object(taskrunner_main, "open_ssh_master", return_value=True),
+            mock.patch("subprocess.Popen", return_value=proc),
+            mock.patch.object(taskrunner_main, "task_exists", side_effect=OperationalError("gone away")),
+            mock.patch.object(taskrunner_main, "stop_remote_job") as stop,
+            mock.patch.object(taskrunner_main, "download_task_files", return_value=False) as download,
+        ):
+            taskrunner_main.runtask(self.task, logfunc=lambda _msg: None, slotid=0)
+
+        download.assert_called_once()
+        # an error is not a cancel, which deletes the remote files
+        stop.assert_not_called()
+
+    def finish_with_database_errors(self, errors: int, **patches: t.Any) -> tuple[mock.Mock, list[float]]:
+        """Run do_task with a collected result and this number of database errors at each query of its end."""
+        exists, finish = taskrunner_main.task_exists, taskrunner_main.mark_finished
+        sleeps: list[float] = []
+
+        def failing(real: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
+            calls = itertools.count()
+
+            def call(*args: t.Any, **kwargs: t.Any) -> t.Any:
+                if next(calls) < errors:
+                    msg = "gone away"
+                    raise OperationalError(msg)
+                return real(*args, **kwargs)
+
+            return call
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(taskrunner_main, "log_general"),
+            mock.patch.object(taskrunner_main, "task_exists", side_effect=failing(exists)),
+            mock.patch.object(taskrunner_main, "mark_finished", side_effect=failing(finish)),
+            mock.patch.object(taskrunner_main, "remove_task_resultfiles") as remove,
+            mock.patch.object(taskrunner_main.time, "sleep", side_effect=sleeps.append),
+            mock.patch.object(taskrunner_main, "attempt_must_stop", return_value=patches.get("stopping", False)),
+        ):
+            resultfile = Path(tmpdir, "job.txt")
+            resultfile.write_text("###MJD uJy\n", encoding="utf-8")
+            with mock.patch.object(taskrunner_main, "runtask", return_value=(resultfile, None)):
+                taskrunner_main.do_task(self.task, slotid=0)
+        return remove, sleeps
+
+    def test_a_short_database_outage_does_not_discard_the_result(self) -> None:
+        remove, sleeps = self.finish_with_database_errors(errors=2)
+
+        remove.assert_not_called()
+        assert sleeps == [taskrunner_main.DATABASE_RETRY_WAIT_SECONDS] * 4, sleeps
+        self.task.refresh_from_db()
+        assert self.task.finishtimestamp is not None
+
+    def test_the_tries_of_the_database_have_a_limit(self) -> None:
+        for name, limit, stopping in (("time", 0.0, False), ("stop", 900.0, True)):
+            with (
+                self.subTest(name),
+                mock.patch.object(taskrunner_main, "DATABASE_RETRY_SECONDS", limit),
+            ):
+                try:
+                    self.finish_with_database_errors(errors=1000, stopping=stopping)
+                except OperationalError:
+                    continue
+                msg = "the tries have no limit"
+                raise AssertionError(msg)
 
     def test_a_cancel_stops_the_remote_command_and_deletes_its_files(self) -> None:
         command, stop = self.run_attempt(cancelled=True)
@@ -5766,8 +6548,8 @@ class RemoteStopTests(TestCase):
         assert late.returncode == 143, (late.returncode, late.stderr)
         assert left == [], left
 
-    def test_a_local_timeout_stops_the_remote_command_and_keeps_the_files(self) -> None:
-        # the remote timeout stops only the first command, and the preview script can still run
+    def test_a_local_time_limit_stops_the_remote_command_and_keeps_the_files(self) -> None:
+        # the program can be complete then, so the task gets a new attempt
         _command, stop = self.run_attempt(timed_out=True)
 
         stop.assert_called_once()
@@ -6000,14 +6782,15 @@ class RemoteStopTests(TestCase):
         proc = mock.MagicMock()
         proc.communicate.return_value = ("", "")
         proc.returncode = 0
+        codes = [255, 12, 0, taskrunner_main.RSYNC_ABSENT_FILE_CODE]
         with (
-            mock.patch.object(taskrunner_main, "run_rsync", side_effect=[255, 12, 0, 23]) as rsync,
+            mock.patch.object(taskrunner_main, "run_rsync", side_effect=codes) as rsync,
             mock.patch.object(taskrunner_main.time, "sleep") as sleep,
         ):
             self.run_attempt_with_real_options(mock.Mock(return_value=True), mock.Mock(return_value=proc), rsync=None)
 
         sources = [Path(call.args[0][-2]).suffix for call in rsync.call_args_list]
-        # the code 23 of the image is a missing file, and not a failed session
+        # the code of the image is a missing file, and not a failed session
         assert sources == [".txt", ".txt", ".txt", ".jpg"], sources
         assert sleep.call_args_list == [mock.call(taskrunner_main.RSYNC_RETRY_WAIT_SECONDS)] * 2
         assert not taskrunner_main.connection_failed
@@ -6347,8 +7130,74 @@ class RemoteCleanUpTests(TestCase):
             mock.patch.object(taskrunner_main, "remove_old_remote_files") as cleanup,
         ):
             taskrunner_main.do_maintenance()
+            assert taskrunner_main._remote_clean_up is not None  # noqa: SLF001
+            taskrunner_main._remote_clean_up.join(10)  # noqa: SLF001
 
         cleanup.assert_called_once()
+
+    def test_a_remote_host_that_does_not_reply_does_not_stop_the_main_loop(self) -> None:
+        replies = threading.Event()
+        logged: list[str] = []
+
+        with mock.patch.object(taskrunner_main, "remove_old_remote_files", side_effect=lambda _log: replies.wait(30)):
+            first = taskrunner_main.start_remote_clean_up(logged.append)
+            assert first is not None
+            assert first.is_alive()
+            # a second thread would wait for the same lock
+            assert taskrunner_main.start_remote_clean_up(logged.append) is None
+            assert any("still runs" in line for line in logged), logged
+
+            replies.set()
+            first.join(10)
+            second = taskrunner_main.start_remote_clean_up(logged.append)
+            assert second is not None
+            second.join(10)
+
+    def test_a_step_that_fails_does_not_stop_the_next_steps(self) -> None:
+        steps = ["remove_unverified_accounts", "remove_tasks_of_inactive_users", "send_pending_batch_emails"]
+        with (
+            mock.patch.object(taskrunner_main, "log_general") as log,
+            mock.patch.object(taskrunner_main, "remove_old_tasks", side_effect=OSError("disk")) as sweep,
+            mock.patch.object(taskrunner_main, "start_remote_clean_up") as cleanup,
+            mock.patch.object(taskrunner_main.taskqueue, "remove_old_usage_records", side_effect=OSError("disk")),
+            contextlib.ExitStack() as stack,
+        ):
+            mocks = [
+                stack.enter_context(mock.patch.object(taskrunner_main, step, side_effect=OSError("disk")))
+                for step in steps
+            ]
+            taskrunner_main.do_maintenance()
+
+        assert sweep.call_count > 1, sweep.call_args_list
+        for stepmock in mocks:
+            stepmock.assert_called_once()
+        cleanup.assert_called_once()
+        messages = "\n".join(str(call) for call in log.call_args_list)
+        for step in [*steps, "remove_old_tasks", "remove_old_usage_records"]:
+            assert f"the step '{step}" in messages, messages
+
+    def test_the_maintenance_keeps_the_api_tasks_of_the_statistics(self) -> None:
+        # the statistics of the last 30 days count the rows, also those of deleted tasks
+        user = User.objects.create_user(username="apistats", email="apistats@example.com", password=None)
+        young, old = (
+            Task.objects.create(
+                user=user,
+                ra=1.0,
+                dec=2.0,
+                from_api=True,
+                is_archived=True,
+                finishtimestamp=timezone.now() - dt.timedelta(days=days),
+            )
+            for days in (29, 32)
+        )
+        with (
+            mock.patch.object(taskrunner_main, "log_general"),
+            mock.patch.object(taskrunner_main, "start_remote_clean_up"),
+        ):
+            taskrunner_main.do_maintenance()
+
+        assert Task.objects.filter(pk=young.pk).exists()
+        assert not Task.objects.filter(pk=old.pk).exists()
 
 
 class SlotStopSignalTests(SimpleTestCase):
@@ -6391,6 +7240,25 @@ class SlotStopSignalTests(SimpleTestCase):
             written = Path(tmpdir, "fprunnerlog_latest.txt").read_text(encoding="utf-8")
 
         assert written.endswith("  the terminal is gone\n"), written
+
+    def test_a_log_file_that_gives_an_error_does_not_stop_the_caller(self) -> None:
+        # The error handlers of the main loop write to the log. An error of the log must not stop
+        # the task runner.
+        yesterday = time.time() - 86400
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(taskrunner_main.runnerstatus, "LOG_DIR", Path(tmpdir)),
+            mock.patch("builtins.print") as printed,
+        ):
+            with mock.patch.object(Path, "open", side_effect=OSError(28, "No space left on device")):
+                taskrunner_main.log_general("no space for this line")
+            logfile = Path(tmpdir, "fprunnerlog_latest.txt")
+            logfile.write_text("old\n", encoding="utf-8")
+            os.utime(logfile, (yesterday, yesterday))
+            with mock.patch.object(taskrunner_main.shutil, "copyfile", side_effect=OSError(28, "No space left")):
+                taskrunner_main.log_general("no space for the archive")
+
+        assert printed.call_count == 2, printed.call_args_list
 
     def test_each_line_of_a_message_has_the_time_and_the_slot(self) -> None:
         # The stderr of ssh has more than one line. A line with no time is not found by a search
@@ -6812,7 +7680,7 @@ class TaskRunnerEmailTests(TestCase):
         taskrunner_main.send_email_if_needed(task=second, logfunc=logged.append)
 
         assert len(django_mail.outbox) == 1, [message.subject for message in django_mail.outbox]
-        assert logged[-1] == "A different slot sends the email for this batch", logged
+        assert logged[-1].startswith("There is no email to send: this batch has its email"), logged
 
     def test_email_sent_once_the_batch_is_complete(self) -> None:
         from atlasserver.taskrunner import main as taskrunner_main
@@ -6861,15 +7729,13 @@ class TaskRunnerEmailTests(TestCase):
     def test_send_failure_does_not_propagate(self) -> None:
         # an exception here used to kill the worker before finishtimestamp was written,
         # so the task was re-dispatched and the remote job re-run forever
-        import smtplib
-
         from atlasserver.taskrunner import main as taskrunner_main
 
         finishing = self.make_batch_task(finished=True)
         logged: list[str] = []
 
         with mock.patch(
-            "django.core.mail.message.EmailMessage.send",
+            "atlasserver.taskrunner.main.EmailMessage.send",
             side_effect=smtplib.SMTPRecipientsRefused({"m@example.com": (550, b"nope")}),
         ):
             taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
@@ -6879,8 +7745,6 @@ class TaskRunnerEmailTests(TestCase):
     def test_a_transient_send_failure_leaves_the_batch_to_the_maintenance(self) -> None:
         # The marker of the batch is set before the send. The maintenance sends only the batches
         # with no marker, and thus the email of a batch with a kept marker never goes.
-        import smtplib
-
         errors: list[Exception] = [
             smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
             TimeoutError("timed out"),
@@ -6888,6 +7752,10 @@ class TaskRunnerEmailTests(TestCase):
             smtplib.SMTPResponseException(421, b"Service not available"),
             smtplib.SMTPRecipientsRefused({"m@example.com": (450, b"Mailbox busy")}),
             smtplib.SMTPAuthenticationError(535, b"Authentication failed"),
+            smtplib.SMTPSenderRefused(550, b"No such sender", "atlas@example.com"),
+            # the daily limit of the mail account, in the reply to the recipient and to the message
+            smtplib.SMTPRecipientsRefused({"m@example.com": (550, b"5.4.5 Daily user sending limit exceeded")}),
+            smtplib.SMTPDataError(550, b"5.4.5 Daily user sending limit exceeded"),
         ]
         for error in errors:
             with self.subTest(error=repr(error)):
@@ -6932,11 +7800,11 @@ class TaskRunnerEmailTests(TestCase):
 
     def test_a_permanent_refusal_is_not_sent_again(self) -> None:
         # each new try gets the same refusal, and the maintenance runs each hour
-        import smtplib
-
         for error in (
             smtplib.SMTPRecipientsRefused({"m@example.com": (550, b"No such user")}),
             smtplib.SMTPDataError(552, b"Message size exceeds the limit"),
+            # smtplib gives the size with the sender address, and the mail server can refuse it there
+            smtplib.SMTPSenderRefused(552, b"5.3.4 Message size exceeds the limit", "atlas@example.com"),
         ):
             with self.subTest(error=repr(error)):
                 Task.objects.all().delete()
@@ -6950,6 +7818,115 @@ class TaskRunnerEmailTests(TestCase):
                 assert send.call_count == 1, send.call_count
                 assert Task.objects.get(pk=finishing.pk).email_sent is True
                 assert any("could not send email" in line for line in logged), logged
+
+    def make_batches(self, count: int) -> None:
+        """Make this number of finished batches, each of which waits for its email."""
+        for index in range(count):
+            task = self.make_batch_task(finished=True)
+            Task.objects.filter(pk=task.pk).update(timestamp=self.stamp + dt.timedelta(minutes=index))
+
+    def test_the_step_ends_at_a_failed_email_after_its_time(self) -> None:
+        # the maintenance blocks the main loop, and each try can wait for the mail server
+        self.make_batches(3)
+        error = ConnectionRefusedError(61, "Connection refused")
+        for maxseconds, tries in ((60.0, 3), (-1.0, 1)):
+            with (
+                self.subTest(maxseconds=maxseconds),
+                mock.patch.object(taskrunner_main, "EMAIL_STEP_MAX_SECONDS", maxseconds),
+                mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=error) as send,
+            ):
+                assert taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None) == 0
+                assert send.call_count == tries, send.call_count
+
+        assert not Task.objects.filter(email_sent=True).exists()
+
+    def test_an_error_of_the_database_does_not_replace_the_stop(self) -> None:
+        self.make_batches(1)
+        update = models.QuerySet.update
+
+        def failing_update(queryset: models.QuerySet, **kwargs: t.Any) -> int:
+            if kwargs == {"email_sent": False}:
+                raise OperationalError(2006, "Server has gone away")
+            return update(queryset, **kwargs)
+
+        with (
+            mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=SystemExit(0)),
+            mock.patch.object(models.QuerySet, "update", failing_update),
+            self.assertRaises(SystemExit),  # noqa: PT027
+        ):
+            taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None)
+
+    def test_an_email_that_was_off_before_the_attempt_does_not_stop_the_batch(self) -> None:
+        first = self.make_batch_task(finished=True)
+        last = self.make_batch_task(finished=True)
+        Task.objects.filter(pk=last.pk).update(send_email=False)
+
+        # the slot reads the task after the user turned the email off
+        taskrunner_main.notify_finished(task=Task.objects.get(pk=last.pk), logfunc=lambda _msg: None)
+
+        assert len(django_mail.outbox) == 1
+        assert f"Task {first.id}:" in str(django_mail.outbox[0].body)
+
+    def test_a_stop_during_the_send_keeps_the_email(self) -> None:
+        # the signal handler of the main process raises SystemExit
+        self.make_batches(1)
+        with mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=SystemExit(0)):
+            try:
+                taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None)
+            except SystemExit:
+                stopped = True
+            else:
+                stopped = False
+
+        assert stopped
+        assert taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None) == 1
+
+    def test_the_last_task_with_its_email_off_sends_the_email_of_the_others(self) -> None:
+        first = self.make_batch_task(finished=True)
+        last = self.make_batch_task(finished=True)
+        Task.objects.filter(pk=last.pk).update(send_email=False)
+
+        taskrunner_main.notify_finished(task=last, logfunc=lambda _msg: None)
+
+        assert len(django_mail.outbox) == 1
+        body = str(django_mail.outbox[0].body)
+        assert f"Task {first.id}:" in body, body
+        assert f"Task {last.id}:" not in body, body
+
+        # no task of the batch requests an email
+        Task.objects.update(send_email=False, email_sent=False)
+        taskrunner_main.notify_finished(task=last, logfunc=lambda _msg: None)
+        assert len(django_mail.outbox) == 1
+
+    def test_the_email_shows_the_error_of_a_task(self) -> None:
+        task = self.make_batch_task(finished=True)
+        Task.objects.filter(pk=task.pk).update(error_msg="No data returned")
+
+        assert taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None) == 1
+
+        assert "error: No data returned" in str(django_mail.outbox[0].body)
+
+    def test_an_api_task_of_the_same_second_is_not_in_the_batch(self) -> None:
+        # an API task gets no email, so a web batch must not wait for it
+        finishing = self.make_batch_task(finished=True)
+        apitask = self.make_batch_task(finished=False)
+        Task.objects.filter(pk=apitask.pk).update(from_api=True)
+
+        assert taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None) == 1
+        Task.objects.filter(pk=finishing.pk).update(email_sent=False)
+        assert taskrunner_main.send_email_if_needed(task=finishing, logfunc=lambda _msg: None)
+
+        for message in django_mail.outbox:
+            assert f"Task {finishing.id}:" in str(message.body)
+            assert f"Task {apitask.id}:" not in str(message.body)
+
+    def test_the_email_goes_to_the_address_at_the_finish(self) -> None:
+        finishing = self.make_batch_task(finished=True)
+        User.objects.filter(pk=self.user.pk).update(email="new@example.com")
+
+        taskrunner_main.notify_finished(task=finishing, logfunc=lambda _msg: None)
+
+        assert [message.to for message in django_mail.outbox] == [["new@example.com"]]
 
     def test_the_email_does_not_list_a_task_that_its_user_deleted(self) -> None:
         # a deleted finished task stays as an archived row, with its comment and a link to a page
@@ -7553,6 +8530,14 @@ class CallbackUrlValidationTests(TestCase):
     def test_plain_http_is_rejected(self) -> None:
         self.assert_rejected("http://example.com/hook")
 
+    def test_a_url_with_other_than_ascii_characters_is_rejected(self) -> None:
+        # http.client writes the request line in ASCII. A host name has an xn-- form for the client.
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, None, None, "", ("93.184.216.34", 443))]):
+            for url in ("https://example.com/h\u00f6\u00f6k", "https://ex\u00e4mple.com/hook"):
+                self.assert_rejected(url)
+            assert validate_callback_url("https://example.com/h%C3%B6k")
+            assert validate_callback_url("https://xn--mller-kva.example/hook")
+
     def test_non_http_schemes_are_rejected(self) -> None:
         for url in ("file:///etc/passwd", "ftp://example.com/x", "gopher://example.com/", "javascript:alert(1)"):
             self.assert_rejected(url)
@@ -7689,6 +8674,28 @@ class CallbackSendingTests(TestCase):
             taskrunner_main.notify_finished(task=task, logfunc=lambda _msg: None)
 
         return captured["payload"]
+
+    def test_a_change_of_the_url_during_the_run_has_an_effect(self) -> None:
+        # the slot process read the task at the start of the attempt
+        task = self.make_task(callback_url="https://example.com/old")
+        for url in ("https://example.com/new", None):
+            with self.subTest(url=url), mock.patch.object(taskrunner_main, "send_task_callback") as send:
+                Task.objects.filter(pk=task.pk).update(callback_url=url)
+                task.callback_url = "https://example.com/old"
+
+                taskrunner_main.notify_finished(task=task, logfunc=lambda _msg: None)
+
+                sent = [call.kwargs["task"].callback_url for call in send.call_args_list]
+                assert sent == ([url] if url else []), sent
+
+    def test_a_database_error_does_not_stop_the_callback(self) -> None:
+        task = self.make_task(callback_url="https://example.com/old")
+        with (
+            mock.patch.object(taskrunner_main.Task.objects, "select_related", side_effect=OperationalError("gone")),
+            mock.patch.object(taskrunner_main, "send_task_callback") as send,
+        ):
+            taskrunner_main.notify_finished(task=task, logfunc=lambda _msg: None)
+        send.assert_called_once()
 
     def test_a_finished_task_reports_success_and_a_finish_time(self) -> None:
         # do_task() records the result with a queryset update, which leaves the in-memory instance
@@ -8442,6 +9449,8 @@ class WebserverStartTests(SimpleTestCase):
 
         with (
             mock.patch.object(atlaswebserver, "get_httpd_pid", return_value=None),
+            # start() changes the mode of the .env file there
+            mock.patch.object(atlaswebserver, "ATLASSERVERPATH", Path(tempfile.mkdtemp())),
             mock.patch.object(atlaswebserver, "APACHEPATH", Path(tempfile.mkdtemp())),
             mock.patch.object(atlaswebserver, "run_command", return_value=1) as runcommand,
             mock.patch.object(atlaswebserver, "clear_page_cache"),
@@ -8690,6 +9699,8 @@ class AtlasCommandTests(TestCase):
     argument or five.
     """
 
+    codefile = Path("~/atlasserver/results/job00001.code")
+
     def setUp(self) -> None:
         self.user = User.objects.create_user(username="cmd", email="cmd@example.com", password=None)
 
@@ -8699,7 +9710,9 @@ class AtlasCommandTests(TestCase):
         return Task.objects.create(user=self.user, **kwargs)
 
     def fp_command(self, task: Task) -> str:
-        return taskrunner_main.build_fp_command(task, remoteresultfile=Path("~/atlasserver/results/job00001.txt"))
+        return taskrunner_main.build_fp_command(
+            task, remoteresultfile=Path("~/atlasserver/results/job00001.txt"), codefile=self.codefile
+        )
 
     def test_coordinates_are_passed_as_floats(self) -> None:
         command = self.fp_command(self.make_task(mjd_min=None))
@@ -8723,12 +9736,12 @@ class AtlasCommandTests(TestCase):
     def test_reduced_images_set_both_the_flag_and_the_image_mode(self) -> None:
         command = self.fp_command(self.make_task(use_reduced=True, mjd_min=None))
         assert " red=1" in command
-        assert command.endswith(" red")
+        assert command.split(" || ")[-2].endswith(" red")
 
     def test_difference_images_are_the_default(self) -> None:
         command = self.fp_command(self.make_task(mjd_min=None))
         assert " red=1" not in command
-        assert command.endswith(" diff")
+        assert command.split(" || ")[-2].endswith(" diff")
 
     def test_proper_motion_is_only_sent_when_set(self) -> None:
         plain = self.fp_command(self.make_task(mjd_min=None))
@@ -8757,6 +9770,7 @@ class AtlasCommandTests(TestCase):
             remoteresultfile=Path("~/atlasserver/results/job00001.fits"),
             remotedatafile=Path("~/atlasserver/results/job00001.txt"),
             remotetaskdir=Path("~/atlasserver/results/task00001"),
+            codefile=self.codefile,
         )
 
     def test_ssostack_mjds_are_integers(self) -> None:
@@ -8787,11 +9801,11 @@ class AtlasCommandTests(TestCase):
     def test_uv_starts_the_scripts(self) -> None:
         # the python3 command of sc01 is too old for the scripts, and only uv reads their blocks
         fp = self.fp_command(self.make_task(mjd_min=None))
-        assert "; uv run --quiet --script ~/atlas_gettaskimage.py " in fp, fp
+        assert "; timeout --kill-after=30s 300s uv run --quiet --script ~/atlas_gettaskimage.py " in fp, fp
 
         task = self.make_task(ra=None, dec=None, mpc_name="Makemake", mjd_min=59000.0, mjd_max=59100.0)
         sso = self.ssostack_command(task)
-        assert "; uv run --quiet --script ~/atlas_gettaskimage_ssostack.py " in sso, sso
+        assert "; timeout --kill-after=30s 300s uv run --quiet --script ~/atlas_gettaskimage_ssostack.py " in sso, sso
 
     def test_ssostack_cleans_up_the_remote_directory(self) -> None:
         task = self.make_task(ra=None, dec=None, mpc_name="Makemake", mjd_min=59000.0, mjd_max=59100.0)
@@ -8840,6 +9854,30 @@ class RunRsyncTests(TestCase):
         assert result == 12
         assert any("exited with code 12" in line for line in logged), logged
         assert "STDERR: connection closed" in logged, logged
+
+    def test_only_an_absent_remote_file_has_the_code_of_an_absent_file(self) -> None:
+        # rsync gives the code 23 for many errors. Only an absent file permits the task to finish
+        # without that file.
+        absent = 'rsync: [sender] link_stat "/home/yoda/job00001.jpg" failed: No such file or directory (2)'
+        for stderr, code in (
+            (absent, taskrunner_main.RSYNC_ABSENT_FILE_CODE),
+            ('rsync: [sender] send_files failed to open "/home/yoda/job00001.jpg": Permission denied (13)', 23),
+            ('rsync: [receiver] mkstemp "/x/.job00001.jpg.a" failed: No such file or directory (2)', 23),
+        ):
+            finished = subprocess.CompletedProcess(args=[], returncode=23, stdout="", stderr=stderr)
+            with (
+                self.subTest(stderr=stderr),
+                mock.patch.object(taskrunner_main.subprocess, "run", return_value=finished),
+            ):
+                assert taskrunner_main.run_rsync(["rsync", "a", "b"], lambda _msg: None) == code
+
+    def test_a_copy_that_is_not_complete_gives_a_new_attempt(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch.object(taskrunner_main, "run_rsync", return_value=23),
+        ):
+            copies = [(Path("~/results/job.fits"), Path(tmpdir, "job.fits"))]
+            assert not taskrunner_main.download_task_files(copies, "a" * 32, lambda _msg: None, [], None)
 
     def test_the_ssh_options_go_to_rsync_as_one_argument(self) -> None:
         finished = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
@@ -9294,7 +10332,8 @@ class RemoveOldTasksTests(TestCase):
 
         def hard_delete_pair() -> None:
             parent = self.make_old_task(days=200, request_type="FP", from_api=True)
-            self.make_imagerequest(parent)
+            child = self.make_imagerequest(parent)
+            Task.objects.filter(pk=child.pk).update(is_archived=True)
 
         def archive_pair() -> None:
             parent = self.make_old_task(days=200, request_type="FP")
@@ -9342,11 +10381,11 @@ class RemoveOldTasksTests(TestCase):
     def test_a_hard_delete_leaves_no_file_behind(self) -> None:
         """Every file of a deleted row goes, whichever rows the batch brought in together.
 
-        parent_task cascades, and the collector never calls delete_result_files(), so a cascaded
-        child's zip was left with no row that could ever name it. A child selected beside its
-        parent, or two children of one parent, each once kept the parent's file for the other. The
-        reclamation weighs one fixed set of doomed rows, so what brought the others in cannot
-        change the answer.
+        The delete of a parent deletes its children by cascade, and the cascade does not call
+        delete_result_files(). A child that the sweep selects together with its
+        parent must not keep a file for it, and two children of one parent must not keep a file for
+        each other. The removal of the files uses one fixed set of the rows that go. Thus the
+        reason for which a row is in the set does not change the result.
         """
 
         def api_sweep() -> None:
@@ -9357,14 +10396,15 @@ class RemoveOldTasksTests(TestCase):
             # names no request_type, so it selects the parent and the child alike
             taskrunner_main.remove_old_tasks(days_ago=183, harddeleterecord=True, logfunc=silent)
 
-        # (name, children, days since the children finished, sweep): a recent child is not
-        # selected by the sweep, so the parent's deletion cascades to it
+        # (name, children, days since the children finished, whether they are archived, sweep): a
+        # recent child is not selected by the sweep, so the parent's deletion cascades to it
         shapes = [
-            ("cascaded child", 1, 0, api_sweep),
-            ("child selected beside its parent", 1, 200, widest_sweep),
-            ("two children", 2, 200, widest_sweep),
+            ("cascaded archived child", 1, 0, True, api_sweep),
+            ("child selected beside its parent", 1, 200, False, widest_sweep),
+            ("archived child selected beside its parent", 1, 200, True, widest_sweep),
+            ("two children", 2, 200, False, widest_sweep),
         ]
-        for name, childcount, childdays, sweep in shapes:
+        for name, childcount, childdays, archived, sweep in shapes:
             with (
                 self.subTest(shape=name),
                 tempfile.TemporaryDirectory() as tmpdir,
@@ -9373,7 +10413,9 @@ class RemoveOldTasksTests(TestCase):
                 parent = self.make_old_task(days=200, request_type="FP", from_api=True)
                 for _ in range(childcount):
                     # each child has a zip of its own, and the parent a legacy one under its name
-                    self.write_results(tmpdir, self.make_imagerequest(parent, days=childdays), (".zip",))
+                    child = self.make_imagerequest(parent, days=childdays)
+                    Task.objects.filter(pk=child.pk).update(is_archived=archived)
+                    self.write_results(tmpdir, child, (".zip",))
                 prefix = self.write_results(tmpdir, parent, (".txt", ".jpg", ".zip"))
 
                 sweep()
@@ -9381,6 +10423,98 @@ class RemoveOldTasksTests(TestCase):
                 assert not Task.objects.exists(), f"{name}: the rows survived the sweep"
                 left = self.files_left(prefix)
                 assert not left, f"{name}: files left behind with no row that can ever name them: {left}"
+
+    def test_a_hard_delete_keeps_a_parent_with_a_live_image_request(self) -> None:
+        # the cascade would remove an image request that waits, runs, or has a new result
+        parent = self.make_old_task(days=200, request_type="FP", from_api=True, is_archived=True)
+        waiting = parent.new_imagerequest(user=self.user, from_api=False)
+        waiting.save()
+
+        taskrunner_main.remove_old_tasks(days_ago=31, harddeleterecord=True, from_api=True, logfunc=silent)
+        assert set(Task.objects.values_list("id", flat=True)) == {parent.id, waiting.id}
+
+        Task.objects.filter(pk=waiting.pk).update(is_archived=True, finishtimestamp=timezone.now())
+        taskrunner_main.remove_old_tasks(days_ago=31, harddeleterecord=True, from_api=True, logfunc=silent)
+        assert not Task.objects.exists()
+
+    def test_an_image_request_that_never_finishes_goes_with_its_parent(self) -> None:
+        # such a request fails at each attempt, and it uses a slot again and again
+        for old, finished in ((True, False), (False, False), (True, True)):
+            with self.subTest(old=old, finished=finished):
+                Task.objects.all().delete()
+                parent = self.make_old_task(days=200, request_type="FP", from_api=True)
+                child = parent.new_imagerequest(user=self.user, from_api=False)
+                child.save()
+                days = taskrunner_main.IMAGEREQUEST_MAX_AGE_DAYS + (1 if old else -1)
+                Task.objects.filter(pk=child.pk).update(
+                    timestamp=timezone.now() - dt.timedelta(days=days),
+                    finishtimestamp=timezone.now() if finished else None,
+                )
+
+                taskrunner_main.remove_old_tasks(days_ago=31, harddeleterecord=True, from_api=True, logfunc=silent)
+
+                left = set(Task.objects.values_list("id", flat=True))
+                assert left == (set() if old and not finished else {parent.id, child.id}), left
+
+    def test_a_request_made_before_the_lock_keeps_its_parent(self) -> None:
+        parent = self.make_old_task(days=200, request_type="FP", from_api=True)
+        other = self.make_old_task(days=200, request_type="FP", from_api=True)
+        real = taskrunner_main.prefetch_related_objects
+
+        def request_arrives(tasks: t.Any, *lookups: t.Any) -> None:
+            # after the select of the batch and before the read of the image requests
+            if not Task.objects.filter(parent_task=parent).exists():
+                parent.new_imagerequest(user=self.user, from_api=False).save()
+            real(tasks, *lookups)
+
+        with mock.patch.object(taskrunner_main, "prefetch_related_objects", side_effect=request_arrives):
+            taskrunner_main.remove_old_tasks(days_ago=31, harddeleterecord=True, from_api=True, logfunc=silent)
+
+        assert Task.objects.filter(pk=parent.pk).exists()
+        assert Task.objects.filter(parent_task=parent).count() == 1
+        assert not Task.objects.filter(pk=other.pk).exists()
+
+    def test_a_task_whose_files_cannot_be_deleted_stays_alone(self) -> None:
+        # an error for one such file must not stop the later steps of the maintenance
+        for harddelete in (False, True):
+            with self.subTest(harddelete=harddelete), mock.patch.object(taskrunner_main, "MAINTENANCE_BATCH_SIZE", 2):
+                Task.objects.all().delete()
+                tasks = [self.make_old_task(days=200, request_type="FP") for _ in range(5)]
+                parent = tasks[0]
+                child = self.make_imagerequest(parent, days=200)
+                Task.objects.filter(pk=child.pk).update(is_archived=True)
+                stuck = child if harddelete else parent
+                logged: list[str] = []
+                real = Task.delete_result_files
+
+                def delete_files(task: Task, stuck: Task = stuck, real: t.Any = real, **kwargs: t.Any) -> None:
+                    if task.pk == stuck.pk:
+                        msg = "not permitted"
+                        raise PermissionError(msg)
+                    real(task, **kwargs)
+
+                with mock.patch.object(Task, "delete_result_files", delete_files):
+                    taskrunner_main.remove_old_tasks(
+                        days_ago=183, harddeleterecord=harddelete, request_type=None, logfunc=logged.append
+                    )
+
+                left = set(Task.live().values_list("id", flat=True))
+                assert left == {parent.id}, left
+                assert Task.objects.filter(pk=child.pk).exists()
+                assert any(f"files of task {stuck.pk}" in line for line in logged), logged
+                assert not any("stopped after" in line for line in logged), logged
+
+    def test_an_archived_task_has_the_time_of_the_write(self) -> None:
+        # a user can change a task during the sweep, and the ETag of the list uses the newest time
+        task = self.make_old_task(days=200)
+        during: list[dt.datetime] = []
+
+        with mock.patch.object(Task, "delete_result_files", side_effect=lambda **_kw: during.append(timezone.now())):
+            taskrunner_main.remove_old_tasks(days_ago=183, logfunc=silent)
+
+        task.refresh_from_db()
+        assert task.is_archived
+        assert task.task_modified_datetime > during[0]
 
     def test_a_deleted_parent_takes_its_data_file_while_the_image_request_keeps_its_copy(self) -> None:
         """The image request reads its own copy, so the parent's file need not outlive the parent.
@@ -9946,6 +11080,8 @@ class PdfPlotViewTests(TestCase):
 
         with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=capture):
             self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            # without the record of the timeout, which prevents the second render
+            caches["taskderived"].delete(misc.pdfplot_failed_cachekey(self.task.id))
             self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
         assert len(seen) == 2, seen
@@ -9958,7 +11094,52 @@ class PdfPlotViewTests(TestCase):
             response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
         assert response.status_code == 503, response.status_code
-        assert response["Retry-After"] == "30"
+        assert response["Retry-After"] == str(views.PDF_PLOT_DIED_SECONDS)
+
+    def test_the_answer_stays_503_until_a_new_render_is_permitted(self) -> None:
+        # a script can read a 404 as final, and a later render can succeed
+        url = reverse("taskpdfplot", args=[self.task.id])
+        now = time.time()
+        for completed in (False, None):
+            with (
+                self.subTest(completed=completed),
+                self.result_file(),
+                mock.patch.object(views, "make_pdf_plot", return_value=completed) as render,
+                mock.patch.object(views.time, "time", return_value=now) as clock,
+                self.assertLogs("atlasserver", level="WARNING"),
+            ):
+                first = self.client.get(url)
+                clock.return_value = now + 100.0
+                second = self.client.get(url)
+
+                assert (first.status_code, second.status_code) == (503, 503)
+                waits = [int(response["Retry-After"]) for response in (first, second)]
+                assert waits == [views.PDF_PLOT_DIED_SECONDS, views.PDF_PLOT_DIED_SECONDS - 100], waits
+                assert "still being generated" not in second.content.decode()
+                assert render.call_count == 1, render.call_count
+
+                # a plot that exists goes to the client, also with a record of a failure
+                pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+                pdfpath.write_bytes(b"%PDF-1.4 complete")
+                assert self.client.get(url).status_code in {200, 302}
+                pdfpath.unlink()
+
+                self.task.forget_derived_cache()
+                assert self.client.get(url).status_code == 503
+                assert render.call_count == 2, render.call_count
+            caches["taskderived"].clear()
+
+    def test_a_timed_out_render_is_not_repeated_immediately(self) -> None:
+        # the view needs no credentials, and each render holds a worker until the time limit
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", return_value=False) as render:
+            for _ in range(3):
+                self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+
+        assert render.call_count == 1, render.call_count
+
+    def test_the_render_limit_is_below_the_request_limit_of_the_web_server(self) -> None:
+        # mod_wsgi-express stops a worker with a request of 60 seconds
+        assert misc.PDF_PLOT_TIMEOUT_SECONDS + misc.TERMINATE_GRACE_SECONDS < 60
 
     def test_only_one_render_runs_at_a_time_for_a_task(self) -> None:
         """The queue page links a PDF for every finished task, so concurrent hits are routine.
@@ -10047,6 +11228,7 @@ class PdfPlotViewTests(TestCase):
             kwargs["outputpath"].write_bytes(b"%PDF-1.4 truncated")
 
         cache = caches["taskderived"]
+        before = time.time()
         with (
             self.result_file(),
             mock.patch.object(views, "make_pdf_plot", side_effect=render_and_die),
@@ -10057,10 +11239,12 @@ class PdfPlotViewTests(TestCase):
             pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
             assert not pdfpath.exists(), "the view published the render of a child that died"
 
-        assert response.status_code == 404, response.status_code
+        assert response.status_code == 503, response.status_code
         cacheset.assert_called_once_with(
-            misc.pdfplot_failed_cachekey(self.task.id), True, timeout=views.PDF_PLOT_DIED_SECONDS
+            misc.pdfplot_failed_cachekey(self.task.id), mock.ANY, timeout=views.PDF_PLOT_DIED_SECONDS
         )
+        wait = cacheset.call_args.args[1] - before
+        assert views.PDF_PLOT_DIED_SECONDS <= wait < views.PDF_PLOT_DIED_SECONDS + 60, wait
         assert views.PDF_PLOT_DIED_SECONDS < views.PDF_PLOT_FAILURE_SECONDS
         assert any("died" in line for line in logs.output), logs.output
 
@@ -10230,6 +11414,18 @@ class RegistrationVerificationTests(TestCase):
             self.client.post(reverse("resend_verification"), {"email": "newcomer@example.com"})
 
         assert len(django_mail.outbox) == 1, len(django_mail.outbox)
+
+    def test_a_failed_resend_does_not_use_the_permit_of_the_address(self) -> None:
+        self.register()
+        django_mail.outbox.clear()
+
+        with mock.patch.object(views, "send_verification_email", side_effect=OSError("no mail server")):
+            failed = self.client.post(reverse("resend_verification"), {"email": "newcomer@example.com"})
+        second = self.client.post(reverse("resend_verification"), {"email": "newcomer@example.com"})
+
+        assert "on its way" in failed.content.decode()
+        assert "on its way" in second.content.decode()
+        assert len(django_mail.outbox) == 1, "the second request sent no mail"
 
     def test_a_rate_limited_resend_still_looks_the_same(self) -> None:
         self.register()
@@ -11189,6 +12385,21 @@ class ApiTokenPasswordChangeTests(TestCase):
         assert response.status_code == 302, response.content
         self.assert_token_deleted()
 
+    def test_a_disabled_password_deletes_the_token(self) -> None:
+        # an administrator disables the password to stop the use of the account
+        admin_user = User.objects.create_superuser(username="root", email="root@example.com", password=self.oldpassword)
+        self.client.force_login(admin_user)
+
+        response = self.client.post(
+            reverse("admin:auth_user_password_change", args=[self.user.pk]),
+            {"password1": "", "password2": "", "usable_password": "false", "unset-password": "Disable"},
+        )
+
+        assert response.status_code == 302, response.content
+        self.user.refresh_from_db()
+        assert not self.user.has_usable_password()
+        self.assert_token_deleted()
+
     def test_the_admin_password_change_of_the_own_account_deletes_the_token(self) -> None:
         self.user.is_staff = True
         self.user.save()
@@ -11293,6 +12504,53 @@ class ReadThrottleTests(TestCase):
         assert response.status_code == 201, response.content
 
 
+class ClientNetworkTests(SimpleTestCase):
+    """One IPv6 customer has a whole /64 network, so a limit applies to the network."""
+
+    @staticmethod
+    def key(address: str) -> str:
+        return throttles.client_key(RequestFactory().get("/", REMOTE_ADDR=address))
+
+    def test_the_addresses_of_one_ipv6_network_have_one_key(self) -> None:
+        assert self.key("2001:db8:1:2::1") == self.key("2001:db8:1:2:ffff::9")
+        assert self.key("2001:db8:1:2::1") != self.key("2001:db8:1:3::1")
+
+    def test_an_ipv4_address_has_its_own_key(self) -> None:
+        assert self.key("192.0.2.1") != self.key("192.0.2.2")
+        assert self.key("192.0.2.1") == self.key("::ffff:192.0.2.1")
+
+    def test_the_rate_of_an_anonymous_request_uses_the_same_rule(self) -> None:
+        def ident(address: str) -> str:
+            return ForcedPhotRateThrottle().get_ident(Request(RequestFactory().get("/", REMOTE_ADDR=address)))
+
+        assert ident("2001:db8:1:2::1") == ident("2001:db8:1:2:ffff::9") == "2001:db8:1:2::/64"
+        assert ident("192.0.2.1") == "192.0.2.1"
+        assert ident("") == ""
+
+
+class LoginLinkTests(TestCase):
+    """The "Log in" link of the navigation bar."""
+
+    def link(self, url: str) -> str:
+        match = re.search(r'href="([^"]*)">Log in</a>', self.client.get(url).content.decode())
+        assert match is not None, url
+        return match[1]
+
+    def test_the_link_on_the_login_page_keeps_the_original_destination(self) -> None:
+        # the URL of the login page as the destination gives the person the login page after a login
+        login = reverse("login")
+        destination = f"{reverse('task-list')}?cursor=a&b=1"
+        query = urllib.parse.urlencode({"next": destination})
+
+        assert self.link(login) == login
+        kept = self.link(f"{login}?{query}")
+        assert urllib.parse.parse_qs(urllib.parse.urlsplit(kept).query) == {"next": [destination]}, kept
+        assert self.link(f"{login}?next=https://evil.example.com/") == login
+
+    def test_the_link_on_a_different_page_goes_back_to_that_page(self) -> None:
+        assert self.link(reverse("faq")) == f"{reverse('login')}?next={reverse('faq')}"
+
+
 class LoginThrottleTests(TestCase):
     """The endpoint that takes a password was the only unmetered one on the site.
 
@@ -11349,7 +12607,7 @@ class LoginThrottleTests(TestCase):
 
 
 class PdfPlotRenderSlotTests(TestCase):
-    """A render holds a request thread for up to two minutes, and the site has four of them.
+    """A render holds a request thread for up to 50 seconds, and the site has four of them.
 
     The per-task lock stops a herd on one task and says nothing about requests for other tasks, so
     nothing bounded the total. taskpdfplot needs no credentials and is not a DRF view, so no
@@ -12574,7 +13832,7 @@ class SiteNoticeTests(TestCase):
     def test_the_module_is_built(self) -> None:
         # The repository holds the built bundles, and the CI job builds them again to show that
         # they are current. This test finds a source file that has no build.
-        assert (settings.STATIC_ROOT / "js" / "runnerstatus.min.js").is_file()
+        assert (settings.BASE_DIR / "static" / "js" / "runnerstatus.min.js").is_file()
 
     def test_the_note_has_no_control_to_remove_it(self) -> None:
         # The note gives a limit of the measurements, and a reader who put it away would read
@@ -12822,6 +14080,18 @@ class PasswordResetLimitTests(TestCase):
         caches["throttle"].clear()
         django_mail.outbox.clear()
 
+    def test_a_failed_reset_mail_does_not_use_the_permit_of_the_address(self) -> None:
+        User.objects.create_user(username="unlucky", email="unlucky@example.com", password="x")
+        self.addCleanup(caches["throttle"].clear)
+
+        with mock.patch.object(django_mail.EmailMultiAlternatives, "send", side_effect=OSError("no mail server")):
+            failed = self.client.post(reverse("password_reset"), {"email": "unlucky@example.com"})
+        second = self.client.post(reverse("password_reset"), {"email": "unlucky@example.com"})
+
+        assert failed.status_code == second.status_code == 302
+        assert failed["Location"] == second["Location"]
+        assert len(django_mail.outbox) == 1, "the second request sent no mail"
+
     def test_one_mail_per_address_per_interval(self) -> None:
         first = self.client.post(reverse("password_reset"), {"email": "resetme@example.com"})
         second = self.client.post(reverse("password_reset"), {"email": "resetme@example.com"})
@@ -12898,10 +14168,10 @@ class StackRequestFromTheQueuePageTests(TestCase):
         self.user = User.objects.create_user(username="stacklist", email="sl@example.com", password=None)
         self.client.force_login(self.user)
 
-    def submit(self) -> t.Any:
+    def submit(self, **fields: t.Any) -> t.Any:
         return self.client.post(
             reverse("task-list"),
-            data=json.dumps({"request_type": "SSOSTACK", "radeclist": "mpc Makemake"}),
+            data=json.dumps({"request_type": "SSOSTACK", "radeclist": "mpc Makemake", **fields}),
             content_type="application/json",
             HTTP_ACCEPT="application/json",
         )
@@ -12912,6 +14182,15 @@ class StackRequestFromTheQueuePageTests(TestCase):
 
         assert response.status_code == 201, response.content
         assert Task.objects.filter(request_type="SSOSTACK", mpc_name="Makemake").exists()
+
+    def test_only_a_proper_motion_with_a_value_is_refused(self) -> None:
+        # a client can send each field of the form, with null or 0 in the fields that it does not use
+        with override_settings(TEST_USERS=[self.user.pk]):
+            for value in (None, 0, 0.0):
+                response = self.submit(propermotion_ra=value, propermotion_dec=value)
+                assert response.status_code == 201, (value, response.content)
+            for field in ("propermotion_ra", "propermotion_dec"):
+                assert self.submit(**{field: 1.5}).status_code == 400, field
 
     def test_an_ordinary_account_still_cannot(self) -> None:
         response = self.submit()
@@ -13195,7 +14474,7 @@ class NoDataTaskTests(TestCase):
 
             def runtask(task: Task, logfunc: t.Any, slotid: int | None = None) -> tuple[Path, str | None]:
                 # the end of runtask() for a forced photometry task, after the copy from the remote host
-                return resultfile, taskrunner_main.result_file_problem(resultfile)
+                return resultfile, taskrunner_main.clean_result_file(resultfile, lambda _msg: None)
 
             with (
                 mock.patch.object(taskrunner_main, "runtask", side_effect=runtask),
@@ -13240,15 +14519,50 @@ class NoDataTaskTests(TestCase):
         assert resultfile is not None
         assert error_msg == "No images for Caf�", error_msg
 
+    def test_a_result_that_this_server_cannot_clean_gives_a_new_attempt(self) -> None:
+        user = User.objects.create_user(username="fulldisk", email="fulldisk@example.com", password=None)
+        task = Task.objects.create(user=user, ra=1.0, dec=2.0)
+        proc = mock.MagicMock(returncode=0)
+        proc.communicate.return_value = ("", "")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            resultsdir = Path(tmpdir, "results")
+
+            def download(copies: t.Any, *_args: t.Any) -> bool:
+                Path(resultsdir, taskrunner_main.jobfilename(task.id, ".txt")).write_text("text", encoding="utf-8")
+                return True
+
+            with (
+                mock.patch.object(taskrunner_main.settings, "RESULTS_DIR", resultsdir),
+                mock.patch.object(taskrunner_main, "ssh_options", return_value=["-oControlPath=~/x/atlas-0"]),
+                mock.patch.object(taskrunner_main, "open_ssh_master", return_value=True),
+                mock.patch("subprocess.Popen", return_value=proc),
+                mock.patch.object(taskrunner_main, "task_exists", return_value=True),
+                mock.patch.object(taskrunner_main, "download_task_files", side_effect=download),
+                mock.patch.object(taskrunner_main, "clean_result_file", side_effect=OSError(28, "disk full")) as clean,
+            ):
+                result = taskrunner_main.runtask(task, logfunc=lambda _msg: None, slotid=0)
+
+        clean.assert_called_once()
+        assert result == (None, None), result
+
 
 class ResultFileProblemTests(SimpleTestCase):
     """The runner accepts a result file only if it holds forced photometry rows."""
 
     def check(self, content: str) -> str | None:
+        return self.clean(content)[0]
+
+    @staticmethod
+    def clean(content: str) -> tuple[str | None, str, list[str]]:
+        """Clean a file with this content. Return the problem, the content after it, and the log."""
+        logged: list[str] = []
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir, "job00001.txt")
             path.write_text(content, encoding="utf-8")
-            return taskrunner_main.result_file_problem(path)
+            problem = taskrunner_main.clean_result_file(path, logged.append)
+            assert [entry.name for entry in Path(tmpdir).iterdir()] == [path.name]
+            return problem, path.read_text(encoding="utf-8"), logged
 
     def test_an_empty_file_has_no_data(self) -> None:
         assert self.check("") == "No data returned"
@@ -13256,14 +14570,50 @@ class ResultFileProblemTests(SimpleTestCase):
     def test_a_header_alone_has_no_data(self) -> None:
         assert self.check("###MJD m dm uJy duJy\n") == "No data returned"
 
-    def test_a_ragged_row_cannot_be_parsed(self) -> None:
-        assert (
-            self.check("###MJD m dm uJy\n1 2 3 4\nwarning: something odd happened here\n")
-            == "Could not parse the result file"
-        )
+    def test_a_diagnostic_line_goes_and_the_rows_stay(self) -> None:
+        header, row = "###MJD m dm uJy", "59000.1 18.2 0.1 100"
+        for lines in (
+            [header, "warning: something odd", row],
+            ["ERROR first line", header, row],
+            [header, row, "a b c d"],
+        ):
+            with self.subTest(lines=lines):
+                problem, content, logged = self.clean("\n".join(lines) + "\n")
+
+                assert problem is None, problem
+                assert content == f"{header}\n{row}\n", content
+                assert "removed 1 lines" in logged[0], logged
+
+    def test_a_damaged_photometry_row_gives_an_error(self) -> None:
+        # the light curve is not complete, and its user must know this
+        header, row = "###MJD m dm uJy", "59000.1 18.2 0.1 100"
+        for damaged in ("59000.2 18.2", f"{row} 7", "59000.2 18.2 0.1 x"):
+            with self.subTest(damaged=damaged):
+                content = f"{header}\n{row}\n{damaged}\n"
+                problem, left, logged = self.clean(content)
+
+                assert problem == "Could not parse the result file", problem
+                assert left == content, left
+                assert any(damaged in line for line in logged), logged
+
+    def test_a_full_local_disk_leaves_no_second_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir, "job00001.txt")
+            path.write_text("###MJD m dm uJy\n59000.1 18.2 0.1 100\na warning\n", encoding="utf-8")
+            with mock.patch.object(Path, "replace", side_effect=OSError(28, "No space left on device")):
+                try:
+                    taskrunner_main.clean_result_file(path, lambda _msg: None)
+                except OSError as ex:
+                    raised = ex.errno
+                else:
+                    raised = None
+
+            assert raised == 28, raised
+            assert [entry.name for entry in Path(tmpdir).iterdir()] == [path.name]
 
     def test_a_data_row_is_fine(self) -> None:
-        assert self.check("###MJD m dm uJy\n59000.1 18.2 0.1 100\n") is None
+        content = "###MJD m dm uJy\n59000.1 18.2 0.1 100\n"
+        assert self.clean(content) == (None, content, [])
 
     def test_the_full_result_format_is_fine(self) -> None:
         assert self.check(RESULTFILE_HEADER + "\n" + RESULTFILE_DATAROW) is None
@@ -13277,7 +14627,7 @@ class ResultFileProblemTests(SimpleTestCase):
     def test_a_header_without_the_flux_column_cannot_be_parsed(self) -> None:
         assert self.check("###MJD m dm\n59000.1 18.2 0.1\n") == "Could not parse the result file"
 
-    def test_a_short_row_cannot_be_parsed(self) -> None:
+    def test_a_short_row_alone_cannot_be_parsed(self) -> None:
         assert self.check("###MJD m dm uJy\nwarning\n") == "Could not parse the result file"
 
     def test_text_in_a_numeric_column_cannot_be_parsed(self) -> None:
@@ -13366,6 +14716,180 @@ class StatsFragmentQueryStringTests(TestCase):
             assert response.status_code == 302, (name, response.status_code)
             assert response["Location"] == reverse(name), name
 
+    def test_only_get_and_head_are_permitted(self) -> None:
+        # the page cache stores no answer to a different method, so each one is a full rebuild
+        for name in ("statsshortterm", "statslongterm", "statscoordchart", "statsusagechart"):
+            for method in ("OPTIONS", "POST", "PROPFIND"):
+                assert self.client.generic(method, reverse(name)).status_code == 405, (name, method)
+
+
+@override_settings(DEBUG=False, ADMINS=[("Admin", "admin@example.com")], SERVER_EMAIL="server@example.com")
+class ErrorMailTests(TestCase):
+    """The mail that reports a server error to the administrators."""
+
+    password = "Invented-Zebra-4711"  # noqa: S105
+
+    def setUp(self) -> None:
+        for alias in ("default", "throttle"):
+            caches[alias].clear()
+            self.addCleanup(caches[alias].clear)
+        User.objects.create_user(username="reporter", email="reporter@example.com", password=self.password)
+        self.client.raise_request_exception = False
+
+    def assert_no_password(self, response: t.Any, *secrets: str) -> None:
+        assert response.status_code == 500, response.status_code
+        assert django_mail.outbox, "no error mail"
+        for message in django_mail.outbox:
+            assert isinstance(message, django_mail.EmailMultiAlternatives)
+            # the HTML part shows the local variables of each frame
+            assert not message.alternatives
+            for text in (message.subject, message.body):
+                for secret in (self.password, *secrets):
+                    assert secret not in text, [line for line in text.splitlines() if secret in line][:3]
+
+    @staticmethod
+    def broken_database(start: str = "", table: str = "auth_user") -> t.Any:
+        """Return a context in which each statement on the table that starts with this text fails."""
+
+        def refuse(execute: t.Any, sql: str, params: t.Any, many: bool, context: t.Any) -> t.Any:
+            if table in sql and sql.startswith(start):
+                msg = "the server went away"
+                raise OperationalError(2013, msg)
+            return execute(sql, params, many, context)
+
+        return connection.execute_wrapper(refuse)
+
+    def test_the_registration_page_hides_the_password(self) -> None:
+        fields = {"username": "newcomer", "email": "n@example.com"}
+        with self.broken_database():
+            response = self.client.post(
+                reverse("register"), {**fields, "password1": self.password, "password2": self.password}
+            )
+
+        self.assert_no_password(response)
+
+    def test_the_token_endpoint_hides_the_password(self) -> None:
+        fields = {"username": "reporter", "password": self.password}
+        for contenttype in (MULTIPART_CONTENT, "application/json"):
+            django_mail.outbox.clear()
+            with self.broken_database():
+                response = self.client.post(reverse("api-token-auth"), fields, content_type=contenttype)
+
+            self.assert_no_password(response)
+
+    def test_a_basic_header_hides_the_password(self) -> None:
+        credentials = base64.b64encode(f"reporter:{self.password}".encode()).decode()
+        with self.broken_database():
+            response = self.client.get(
+                reverse("task-list"), headers={"authorization": f"Basic {credentials}", "accept": "application/json"}
+            )
+
+        self.assert_no_password(response, credentials)
+
+    def test_a_failed_write_of_a_new_hash_hides_the_password(self) -> None:
+        # a login writes a new hash if the parameters of the old hash are not the present ones
+        weak = PBKDF2PasswordHasher().encode(self.password, "abcdefgh", iterations=1)
+        User.objects.update(password=weak)
+        with (
+            override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.PBKDF2PasswordHasher"]),
+            self.broken_database("UPDATE"),
+        ):
+            response = self.client.post(reverse("login"), {"username": "reporter", "password": self.password})
+
+        self.assert_no_password(response, weak)
+
+    def test_a_token_header_hides_the_token(self) -> None:
+        key = "0123456789abcdef0123456789abcdef01234567"
+        with self.broken_database(table="authtoken_token"):
+            response = self.client.get(
+                reverse("task-list"), headers={"authorization": f"Token {key}", "accept": "application/json"}
+            )
+
+        self.assert_no_password(response, key)
+
+    def test_an_error_before_the_view_hides_the_password_and_the_session(self) -> None:
+        # the admin site reads the session before a decorator of its view runs
+        user = User.objects.get(username="reporter")
+        User.objects.update(is_staff=True, is_superuser=True)
+        for path in (reverse("email_change"), reverse("admin:password_change"), reverse("admin:login")):
+            with self.subTest(path=path):
+                django_mail.outbox.clear()
+                self.client.force_login(user)
+                sessionkey = self.client.cookies[settings.SESSION_COOKIE_NAME].value
+                names = ("password", "old_password", "new_password1", "new_password2")
+                with self.broken_database(table="django_session"):
+                    response = self.client.post(path, dict.fromkeys(names, self.password))
+
+                self.assert_no_password(response, sessionkey)
+
+    def test_text_that_utf8_cannot_encode_gives_one_error_mail(self) -> None:
+        body = (
+            '--B\r\nContent-Disposition: form-data; name="username"\r\n\r\n\\ud800\r\n'
+            f'--B\r\nContent-Disposition: form-data; name="password"\r\n\r\n{self.password}\r\n--B--\r\n'
+        )
+        response = self.client.generic(
+            "POST",
+            # the report shows the values with repr, but the names as they are
+            reverse("login") + "?\\ud800=1",
+            body.encode(),
+            content_type="multipart/form-data; boundary=B; charset=raw_unicode_escape",
+        )
+
+        self.assert_no_password(response)
+        assert len(django_mail.outbox) == 1, len(django_mail.outbox)
+        assert "\\ud800 = '1'" in django_mail.outbox[0].body
+        django_mail.outbox[0].message().as_bytes()
+
+    def test_a_deliberate_503_sends_no_mail(self) -> None:
+        user = User.objects.get(username="reporter")
+        task = Task.objects.create(user=user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        resultfile = Path(settings.STATIC_ROOT, f"{task.localresultfileprefix()}.txt")
+        resultfile.parent.mkdir(parents=True, exist_ok=True)
+        resultfile.touch()
+        self.addCleanup(resultfile.unlink)
+        # no assertLogs here: it takes the handlers away, and the mail handler with them
+        with locks.try_lock(f"pdfplot-lock-{task.id}"):
+            response = self.client.get(reverse("taskpdfplot", args=[task.id]))
+
+        assert response.status_code == 503, response.status_code
+        assert not django_mail.outbox
+
+    def test_an_invalid_request_type_gives_a_validation_error(self) -> None:
+        self.client.force_login(User.objects.get(username="reporter"))
+        response = self.client.post(
+            reverse("task-list"),
+            '{"ra": 1, "dec": 2, "request_type": "\\ud800"}',
+            content_type="application/json",
+            headers={"accept": "application/json"},
+        )
+
+        assert response.status_code == 400, response.status_code
+        assert "request_type must be one of FP" in response.content.decode(), response.content
+        assert not django_mail.outbox
+
+    def test_an_error_of_the_report_stays_in_the_handler(self) -> None:
+        # each middleware layer reports an error of the handler as a new server error
+        with (
+            self.broken_database(),
+            mock.patch("django.utils.log.AdminEmailHandler.emit", side_effect=UnicodeError("bad text")) as emit,
+            mock.patch.object(ErrorMailHandler, "handleError") as handled,
+        ):
+            response = self.client.post(reverse("login"), {"username": "reporter", "password": self.password})
+
+        assert response.status_code == 500, response.status_code
+        assert emit.call_count == 1, emit.call_count
+        assert handled.call_count == 1, handled.call_count
+
+    def test_an_error_of_the_mail_server_stays_in_the_handler(self) -> None:
+        # The test runner replaces settings.MAILERS, so the values come from the module.
+        mailers = importlib.import_module("atlasserver.settings").MAILERS
+        logconfig: dict[str, t.Any] = dict(settings.LOGGING)
+        handler = logconfig["handlers"]["mail_admins"]
+
+        assert mailers[handler["using"]]["OPTIONS"]["fail_silently"] is True
+        assert "fail_silently" not in mailers["default"]["OPTIONS"], "a failed registration mail is silent"
+        assert logconfig["loggers"]["django"]["handlers"][-1] == "mail_admins"
+
 
 class SuspiciousRequestMailTests(TestCase):
     """A SuspiciousOperation is logged at ERROR, and the "django" logger mails ADMINS.
@@ -13373,6 +14897,11 @@ class SuspiciousRequestMailTests(TestCase):
     An anonymous client can send such a request in a loop, and each mail uses the mail account that
     the verification and the result mails also use.
     """
+
+    def setUp(self) -> None:
+        # with no error mail left in the window, each of these tests passes and shows nothing
+        caches["throttle"].clear()
+        self.addCleanup(caches["throttle"].clear)
 
     @override_settings(ADMINS=[("Admin", "admin@example.com")])
     def test_a_404_sends_no_admin_mail(self) -> None:

@@ -44,6 +44,7 @@ from django.db.models.functions import Trunc
 from django.http import FileResponse
 from django.http import HttpResponse
 from django.http import HttpResponseBadRequest
+from django.http import HttpResponseNotAllowed
 from django.http import HttpResponseNotFound
 from django.http import HttpResponseRedirect
 from django.http import JsonResponse
@@ -78,6 +79,7 @@ from atlasserver.forcephot.filters import TaskFilter
 from atlasserver.forcephot.forms import email_is_taken
 from atlasserver.forcephot.forms import EmailChangeForm
 from atlasserver.forcephot.forms import RegistrationForm
+from atlasserver.forcephot.forms import ReportingPasswordResetForm
 from atlasserver.forcephot.forms import ResendVerificationForm
 from atlasserver.forcephot.forms import unverified_accounts_at
 from atlasserver.forcephot.locks import try_lock
@@ -107,6 +109,7 @@ from atlasserver.forcephot.throttles import client_key
 from atlasserver.forcephot.throttles import count_in_window
 from atlasserver.forcephot.throttles import LOGIN_FAILURE_WINDOW_SECONDS
 from atlasserver.forcephot.throttles import note_account_password_failure
+from atlasserver.forcephot.throttles import release_send_permit
 from atlasserver.forcephot.throttles import take_send_permit
 from atlasserver.forcephot.verification import load_email_change_token
 from atlasserver.forcephot.verification import send_email_change_confirmation
@@ -179,8 +182,9 @@ PDF_PLOT_RENDER_SLOTS: t.Final = 2
 # not permanent, so that a change to plot_atlas_fp gets a new render in a maximum of one day.
 PDF_PLOT_FAILURE_SECONDS: t.Final = 60 * 60 * 24
 
-# How long a render whose child process died stops a new render of the same task. The cause is
-# usually not the data file, for example a lack of memory or a full disk. Thus the time is short.
+# How long a render whose child process died, or was too slow, stops a new render of the same task.
+# The cause is frequently not the data file, for example a lack of memory, a full disk or a busy
+# server. Thus the time is short.
 PDF_PLOT_DIED_SECONDS: t.Final = 60 * 5
 
 logger = logging.getLogger(__name__)
@@ -250,17 +254,23 @@ def origin_only_referrer(view):
 
 
 def path_only(view):
-    """Redirect a request that carries a query string to the bare path, before the page cache.
+    """Permit only GET and HEAD, and redirect a request with a query string to the bare path.
+
+    Both apply before the page cache.
 
     For the stats endpoints: the two charts and the two fragments of the stats page. They read no
     parameter, and each costs large queries to build. cache_page keys its entries on the full URL,
     query string included. Without this redirect, each distinct query string is a cache miss and a
     full rebuild, and a loop of them can occupy each worker and cull the cache directory. The
-    redirect costs nothing, and the bare path is what the stats page requests.
+    redirect costs nothing, and the bare path is what the stats page requests. cache_page stores
+    only the answers to GET and HEAD, so a different method also causes a full rebuild each time.
     """
 
     @functools.wraps(view)
     def wrapper(request, *args, **kwargs):
+        if request.method not in {"GET", "HEAD"}:
+            return HttpResponseNotAllowed(["GET", "HEAD"])
+
         # the raw string, not request.GET: "?&" parses to an empty QueryDict but is still a
         # distinct URL, and so a distinct cache key
         if request.META.get("QUERY_STRING"):
@@ -269,6 +279,15 @@ def path_only(view):
         return view(request, *args, **kwargs)
 
     return wrapper
+
+
+def has_entity_tag(request: Request) -> bool:
+    """Return whether the answer to a request is only a function of the parts of get_tasklist_etag.
+
+    The page of the browsable API also contains the login state, the forms with their CSRF token and
+    the static files of the release. A 304 for that page keeps the page from before a login.
+    """
+    return request.accepted_renderer.format != "api"
 
 
 def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, shows_owner_fields: bool = True) -> str:
@@ -306,6 +325,9 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
     # not an OR in the first one: an OR across the join to the parent can stop MariaDB from using
     # an index, and each poll then reads the whole table.
     childtasks = Task.objects.filter(parent_task__user_id=user_id).exclude(user_id=user_id).aggregate(*aggregates)
+    # The other direction: an image request of this user shows a link to its parent. The link goes
+    # when the owner of the parent deletes it.
+    parenttasks = Task.objects.filter(imagerequest__user_id=user_id).exclude(user_id=user_id).aggregate(*aggregates)
 
     return entity_tag(
         request.accepted_renderer.format,
@@ -318,6 +340,7 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
         usertasks["finishtimestamp__max"],
         usertasks["task_modified_datetime__max"],
         *childtasks.values(),
+        *parenttasks.values(),
         # the queue position rendered for a task is relative to the front of the global queue.
         # The caller has made the offset already, for the serializer, and passes it here.
         min_queuepos_relative,
@@ -632,15 +655,18 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
                 data={"name": "Task Queue", "allow_stack_rock": stack_requests_allowed({"request": request})},
             )
 
-        # answer a conditional request before paginating: an unchanged page then costs one
-        # aggregate instead of a count, a page fetch, a prefetch and a full serialisation.
-        # one aggregate for the entity-tag and the serializer both
+        # Answer a conditional request before the pagination. An unchanged page then costs four
+        # aggregates. A full answer also needs a count, a page fetch, a prefetch, and a full
+        # serialisation. The entity tag and the serializer both use this first aggregate.
         queueoffset = Task.min_queuepos_relative()
-        etag = get_tasklist_etag(request, userpk, min_queuepos_relative=queueoffset)
-        # get_conditional_response applies the weak comparison and accepts a list of tags, which
-        # a plain string equality did not: a client that sent W/"..." never got its 304
-        if (notmodified := get_conditional_response(request, etag=etag)) is not None:
-            return notmodified
+        headers: dict[str, str] = {}
+        if has_entity_tag(request):
+            etag = get_tasklist_etag(request, userpk, min_queuepos_relative=queueoffset)
+            headers["ETag"] = etag
+            # get_conditional_response applies the weak comparison and accepts a list of tags, which
+            # a plain string equality did not: a client that sent W/"..." never got its 304
+            if (notmodified := get_conditional_response(request, etag=etag)) is not None:
+                return notmodified
 
         page = self.paginate_queryset(listqueryset)
 
@@ -650,7 +676,7 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
             if not isinstance(paginator, TaskPagination):
                 msg = f"expected TaskPagination, got {type(paginator).__name__}"
                 raise TypeError(msg)
-            return paginator.get_paginated_response(serializer.data, headers={"ETag": etag})
+            return paginator.get_paginated_response(serializer.data, headers=headers)
 
         return Response(self.get_serializer(listqueryset, many=True).data)
 
@@ -674,21 +700,24 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         # the detail view is readable by anyone, so the body depends on who is asking; the list
         # is scoped to the requester, so its body is always the owner's
         queueoffset = Task.min_queuepos_relative()
-        etag = get_tasklist_etag(
-            request,
-            instance.user_id,
-            shows_owner_fields=instance.is_owned_by(request.user),
-            min_queuepos_relative=queueoffset,
-        )
-        if (notmodified := get_conditional_response(request, etag=etag)) is not None:
-            return notmodified
+        headers: dict[str, str] = {}
+        if has_entity_tag(request):
+            etag = get_tasklist_etag(
+                request,
+                instance.user_id,
+                shows_owner_fields=instance.is_owned_by(request.user),
+                min_queuepos_relative=queueoffset,
+            )
+            headers["ETag"] = etag
+            if (notmodified := get_conditional_response(request, etag=etag)) is not None:
+                return notmodified
 
         # The row again, after the aggregates of the ETag. A write that commits between the first
         # read and the ETag is then in the body too. An older body with the newer ETag gets a 304
         # on each poll until the ETag changes again.
         instance = self.get_object()
         serializer = self.get_serializer(instance, context=self.serializer_context(queueoffset))
-        return Response(serializer.data, headers={"ETag": etag})
+        return Response(serializer.data, headers=headers)
 
     def serializer_context(self, queueoffset: int) -> dict[str, t.Any]:
         """Return the usual serializer context with the queue offset the view has made already."""
@@ -732,8 +761,9 @@ class RequestImages(APIView):
             self.check_object_permissions(request, parent_task)
 
             # one live image request per task: a second is the same request again, and the queue
-            # page offers the button only while there is none
-            if parent_task.live_imagerequest_ids():
+            # page offers the button only while there is none. A request that finished with an
+            # error does not count; see Task._imagerequest_task
+            if parent_task.imagerequest_task_id is not None:
                 return JsonResponse(
                     {"non_field_errors": "An image request for this task is already queued."}, status=409
                 )
@@ -1630,6 +1660,8 @@ class SiteOriginPasswordResetView(PasswordResetView):
     An unset SITE_ORIGIN keeps Django's own behaviour, for development and the tests.
     """
 
+    form_class = ReportingPasswordResetForm
+
     @override
     def setup(self, request, *args, **kwargs) -> None:
         """Pin the values the reset mail template reads, before the form is handled."""
@@ -1679,13 +1711,19 @@ class SiteOriginPasswordResetView(PasswordResetView):
         cannot learn from the answer whether the address is registered.
         """
         emailkey = hashlib.sha256(form.cleaned_data["email"].lower().encode()).hexdigest()
-        may_send = take_send_permit(f"passwordreset-{emailkey}", PASSWORD_RESET_INTERVAL_SECONDS)
+        limitkey = f"passwordreset-{emailkey}"
+        may_send = take_send_permit(limitkey, PASSWORD_RESET_INTERVAL_SECONDS)
         if not may_send:
             return HttpResponseRedirect(self.get_success_url())
 
-        return super().form_valid(form)
+        response = super().form_valid(form)
+        if isinstance(form, ReportingPasswordResetForm) and form.send_failed:
+            release_send_permit(limitkey)
+        return response
 
 
+# the error mails show the fields of the request; the decorator hides the passwords in them
+@sensitive_post_parameters("password1", "password2")
 def register(request):
     if request.method == "POST":
         clientkey = client_key(request)
@@ -1983,7 +2021,8 @@ def resend_verification(request):
         # state such as the queue-recalc counter. The limit per client address above bounds these
         # keys.
         emailkey = hashlib.sha256(email.lower().encode()).hexdigest()
-        may_send = take_send_permit(f"resendverification-{emailkey}", RESEND_VERIFICATION_INTERVAL_SECONDS)
+        limitkey = f"resendverification-{emailkey}"
+        may_send = take_send_permit(limitkey, RESEND_VERIFICATION_INTERVAL_SECONDS)
 
         if may_send:
             user = unverified_account_for(email)
@@ -2001,6 +2040,7 @@ def resend_verification(request):
                     send_verification_email(request, user)
                 except Exception:
                     logger.exception("Could not resend a verification email")
+                    release_send_permit(limitkey)
 
         # reported as sent either way, whether or not an account exists and whether or not the
         # rate limit allowed this one: neither is something a stranger should be able to probe for
@@ -2013,9 +2053,10 @@ def resend_verification(request):
     )
 
 
-@login_required
-# the form posts the current password; Django's error reports then hide it
+# The form posts the current password, and Django's error reports then hide it. This decorator is the
+# first, because login_required reads the database.
 @sensitive_post_parameters("password")
+@login_required
 def change_email(request):
     status = 200
 
@@ -2065,7 +2106,7 @@ def change_email(request):
                     # and release the slot, or the retry this advises would be met by the
                     # "just sent" message below for the next minute -- telling the user their mail
                     # is on its way when the send is exactly what failed
-                    caches["throttle"].delete(limitkey)
+                    release_send_permit(limitkey)
                     form.add_error(
                         None,
                         "We could not send the confirmation email just now. Please try again in a "
@@ -2322,7 +2363,13 @@ def resultplotdatajs(request, taskid):
     # that had loaded a plot earlier the same day was told 304 and went on running the previous
     # script -- which, across the jQuery removal, meant a page of blank plots and "Can't find
     # variable: $" until midnight. Quoted, because a bare token is not a valid entity-tag.
-    etag = None if settings.DEBUG else entity_tag(settings.STATIC_VERSION, task.task_modified_datetime)
+    #
+    # The key of the cached data has the version of its format, so a new format also gives a new tag.
+    etag = (
+        None
+        if settings.DEBUG
+        else entity_tag(settings.STATIC_VERSION, resultplotdatajs_cachekey(taskid), task.task_modified_datetime)
+    )
 
     if etag is not None and (notmodified := get_conditional_response(request, etag=etag)) is not None:
         return notmodified
@@ -2419,7 +2466,7 @@ def resultplotdatajs(request, taskid):
             )
             divid = f"plotforcedflux-task-{taskid}"
 
-            for color, filterband in [(11, "c"), (12, "o"), (8, "w")]:
+            for color, filterband in [(11, "c"), (12, "o"), (8, "w"), (5, "I")]:
                 dffilter = dfforcedphot[dfforcedphot["F"] == filterband]
 
                 # itertuples rather than iterrows: iterrows builds a Series per row, and a result
@@ -2477,8 +2524,10 @@ def resultplotdatajs(request, taskid):
         strjs += read_plotscript(plotscript)
 
     # only set the header when there is one: Django stringifies whatever it is given, so passing the
-    # DEBUG-mode None sent the literal header "ETag: None"
-    headers: dict[str, str] = {"ETag": etag} if etag is not None else {}
+    # DEBUG-mode None sent the literal header "ETag: None". An empty answer has no tag, because its
+    # cause can go with no change of the task. An example is a file that the server could not read
+    # for a moment. A 304 would then keep the empty plot in the browser.
+    headers: dict[str, str] = {"ETag": etag} if etag is not None and strjs else {}
 
     return HttpResponse(strjs, content_type="text/javascript", headers=headers)
 
@@ -2506,6 +2555,29 @@ def _pdfplot_unavailable() -> HttpResponse:
         status=503,
         headers={"Retry-After": "30"},
     )
+
+
+def _pdfplot_paused(retrytime: float) -> HttpResponse:
+    """Tell the client that the last render did not complete, and that a new one can start at `retrytime`.
+
+    A 404 is wrong here too: the cause is usually not the data file, and a later render can succeed.
+    """
+    return HttpResponse(
+        "The server could not complete the PDF plot for this task. Please try again in a few minutes.",
+        status=503,
+        headers={"Retry-After": str(max(1, math.ceil(retrytime - time.time())))},
+    )
+
+
+def _pause_pdfplot(taskid: int) -> HttpResponse:
+    """Permit no new render of this plot for PDF_PLOT_DIED_SECONDS, and return the answer that says so.
+
+    The record of the failure is the time.time() of the next permitted render. The record of a render
+    that ended with no file is True; see _render_pdfplot.
+    """
+    retrytime = time.time() + PDF_PLOT_DIED_SECONDS
+    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), retrytime, timeout=PDF_PLOT_DIED_SECONDS)
+    return _pdfplot_paused(retrytime)
 
 
 def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpResponse | None:
@@ -2539,8 +2611,9 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
                     # A signal or an error ended the child, and the file can be a part of a PDF.
                     # The cause is usually not the data file, so the record of the failure is short.
                     logger.warning("PDF plot generation for task %d died before it completed", taskid)
-                    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), True, timeout=PDF_PLOT_DIED_SECONDS)
-                elif completed and renderpath.is_file() and renderpath.stat().st_size > 0:
+                    return _pause_pdfplot(taskid)
+
+                if completed and renderpath.is_file() and renderpath.stat().st_size > 0:
                     # The lock on the row orders this rename with Task.delete, remove_old_tasks and
                     # the delete of an account: each of them locks the row before it removes the
                     # files. Thus a task that goes during the render gets no PDF after its files went.
@@ -2557,7 +2630,9 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
 
             if completed is False:
                 logger.warning("PDF plot generation for task %d exceeded its time limit and was killed", taskid)
-                return _pdfplot_unavailable()
+                # A second render of the same file usually takes the same time. Without this record,
+                # each anonymous request holds a worker for the whole time limit.
+                return _pause_pdfplot(taskid)
 
     return None
 
@@ -2579,14 +2654,12 @@ def taskpdfplot(request, taskid):
         #
         # Only a forced photometry task has a light curve to render. The data file of a stack
         # request is the output of the stack script, and the plotter makes no PDF of it.
-        if (
-            not pdfpath.is_file()
-            and item.request_type == Task.RequestType.FP
-            and not item.error_msg
-            and not caches["taskderived"].get(pdfplot_failed_cachekey(taskid))
-            and (refusal := _render_pdfplot(taskid, resultfilepath, pdfpath)) is not None
-        ):
-            return refusal
+        if not pdfpath.is_file() and item.request_type == Task.RequestType.FP and not item.error_msg:
+            failure = caches["taskderived"].get(pdfplot_failed_cachekey(taskid))
+            if isinstance(failure, float):
+                return _pdfplot_paused(failure)
+            if not failure and (refusal := _render_pdfplot(taskid, resultfilepath, pdfpath)) is not None:
+                return refusal
 
         if pdfpath.is_file():
             # a delete of the task can remove the file after the check

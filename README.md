@@ -78,9 +78,25 @@ ssh atlas 'uv --version; uv python list --only-installed'
 ```
 The `python3` command of sc01 is too old for the scripts. The `env` command of sc01 has no `-S`
 option, so the shebang line of a script cannot start uv there. On the first run of a script, uv
-gets its packages from PyPI and keeps them in its cache. A script that fails on sc01 writes no
-result file, and the task runner then starts the task again without a limit. The slot logs in
+gets its packages from PyPI and keeps them in its cache. An image script that fails on sc01 makes no
+image, and the task then finishes without its preview image. The slot logs in
 `atlasserver/taskrunner/logs/` show the error from sc01 in the lines with `atlas STDERR:`.
+
+An attempt has a time limit of 4 hours (`TASK_MAXTIME_SECONDS` in `atlasserver/taskrunner/main.py`).
+A task whose program reaches this limit finishes with an error message and with no result. It gets
+no new attempt, because a new attempt needs the same time. The image script after the program has
+its own limit of 5 minutes (`IMAGE_SCRIPT_MAXTIME_SECONDS`). At that limit, the task finishes with
+its result and with no preview image.
+
+The program of a task is the forced photometry or the image stack. If this program ends with an exit
+code from 124 to 192, the task runner uses no result. Code 124 is for a time limit. The other codes
+are for a program that did not start or that a signal stopped. The task then gets a new attempt,
+except at the time limit of 4 hours. For each other code that is not zero, the task runner uses the
+result files. The slot log shows each code of this program that is not zero.
+
+A filter on sc01 removes the diagnostic lines from the output of the forced photometry, and the slot
+log shows these lines. A line that starts with an MJD stays. If such a line is not a complete row, the
+task finishes with an error message, because the light curve is not complete.
 
 Install the new scripts on sc01 when you deploy a task runner that starts them in a new way. An
 old task runner cannot start a new script. A new task runner starts an old script with no packages.
@@ -112,16 +128,24 @@ The tasks of the users in the Django group `High priority` start before the task
 users, and the fair share applies between the members. The maximum of 8 slots also applies to a
 member. Thus 3 members with large batches use all 24 slots, and the other users then get no slot.
 
-A task that fails with no result starts again without a limit. It waits before each new attempt:
+A task whose attempt gives no result and no error message starts again without a limit. It waits before each new attempt:
 30 seconds after the end of the first failed attempt, and two times longer after each next
 failure, to a maximum of 10 minutes (`RETRY_WAIT_SECONDS` and `RETRY_WAIT_MAX_SECONDS`). Thus a
 task that always fails does not keep a slot. A failed attempt adds its real run time to the usage
-of its user, as each attempt does, and it adds no other cost.
+of its user, as each attempt does, and it adds no other cost. When the maintenance deletes an old
+task, it also deletes an image request of that task that did not finish in 31 days
+(`IMAGEREQUEST_MAX_AGE_DAYS`).
 
 The task runner can stop while tasks are in the slots. The next task runner records the usage of
 those attempts when it starts, and their tasks start again with no wait. For a task that is not
 finished, the record has the run time to the last write of the status file, which is a maximum of
 15 seconds before the stop.
+
+The commands `atlastaskrunner stop` and `atlastaskrunner restart` ask the task runner to stop. They
+then wait for a maximum of 180 seconds (`STOP_WAIT_SECONDS` in `atlasserver/atlastaskrunner.py`).
+After that time, they close the tmux session and wait for a maximum of 10 seconds more
+(`CLOSE_WAIT_SECONDS`). If the task runner still runs, `restart` starts no new task runner and gives
+an error. Two task runners at one time can start the same task.
 
 A slot that gets a stop signal, or whose task runner stopped, first stops the remote command of
 its task on sc01. The kill of the local `ssh` alone does not stop that command, because the

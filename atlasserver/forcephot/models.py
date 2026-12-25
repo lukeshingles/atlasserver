@@ -401,14 +401,12 @@ class Task(models.Model):
         return self._imagerequest_cache
 
     def _imagerequest_task(self) -> Task | None:
-        """Return the image request that this task reports, or None if it has none."""
-        live = self.live_imagerequests()
+        """Return the image request that this task reports, or None if it has none.
 
-        return live[0] if live else None
-
-    def live_imagerequest_ids(self) -> list[int]:
-        """Return the ids of the image requests that still read this task's data file."""
-        return [imagerequest.id for imagerequest in self.live_imagerequests()]
+        A request that finished with an error has no images, and nothing runs for it. Thus it does
+        not count here, and the user can request the images again. Its own row shows the error.
+        """
+        return next((child for child in self.live_imagerequests() if not (child.finished() and child.error_msg)), None)
 
     @property
     def imagerequest_task_id(self) -> int | None:
@@ -655,16 +653,23 @@ class Task(models.Model):
             # a parent while it copies the parent's data file for a new image request, so that
             # copy is complete, or not started, by the time the file is reclaimed here.
             #
-            # The lock also reads the marker of an attempt and its start time. The instance can
-            # be older than the start of the attempt.
+            # The lock also reads the marker of an attempt, its start time, and the finish time.
+            # The instance can be older than the start of the attempt or the finish. A task that
+            # finished after the read of the instance is archived below, as each finished task.
             openattempt: tuple[bool, dt.datetime | None] | None = None
+            locked: tuple[bool, dt.datetime | None, dt.datetime | None] | None = None
             if self.pk is not None:
-                openattempt = (
+                locked = (
                     Task.objects.select_for_update()
                     .filter(pk=self.pk)
-                    .values_list("attempt_open", "starttimestamp")
+                    .values_list("attempt_open", "starttimestamp", "finishtimestamp")
                     .first()
                 )
+                if locked is not None:
+                    openattempt = locked[:2]
+                    if locked[2] is not None and not self.finished():
+                        self.finishtimestamp = locked[2]
+                        self._localresultfile_cache = UNSET
 
             # cleanup associated files when removing a task object from the database
             self.delete_result_files()
@@ -673,8 +678,11 @@ class Task(models.Model):
             # website
             if self.finished():
                 self.is_archived = True
-                # only the one column changed, so there is no reason to rewrite every other one
-                self.save(update_fields=["is_archived", "task_modified_datetime"])
+                # There is no row if the maintenance deleted it before the lock. The task is then
+                # gone, as the caller wants, and a save raises an error.
+                if locked is not None:
+                    # only the one column changed, so there is no reason to rewrite every other one
+                    self.save(update_fields=["is_archived", "task_modified_datetime"])
                 self.forget_derived_cache()
             else:
                 # The marker of the attempt goes with the row. A task runner that is stopped
@@ -720,10 +728,11 @@ class UsageDay(models.Model):
     from these rows; see forcephot.queue.calculate_queue_positions. The task runner adds to the
     row of the day at the end of each attempt (forcephot.queue.charge_usage).
 
-    A table of its own, and not a sum of the rows of Task, for two reasons. A row of Task goes
-    away: a user can delete a task that waits or runs, and the maintenance of the task runner
-    deletes old rows, the rows of archived API tasks first. And a row of Task holds only the last
-    attempt. A sum of the rows of Task is thus too low for the users with the most tasks.
+    A table of its own, and not a sum of the rows of Task, for two reasons. The first reason is that
+    a row of Task goes away. A user can delete a task that waits or runs. The maintenance of the
+    task runner deletes old rows, the rows of API tasks first. The second reason is that a row of
+    Task holds only the last attempt.
+    A sum of the rows of Task is thus too low for the users with the most tasks.
 
     One row for each day, and not one row for each attempt: the queue order reads all the rows at
     each renumbering.

@@ -99,9 +99,8 @@ jobs:
             # below is only reachable over TCP on the mapped port
             ATLASSERVER_DJANGO_MYSQL_HOST: 127.0.0.1
             DJANGO_SETTINGS_MODULE: atlasserver.settings_test
-            # required whenever DEBUG is off, which the "Start and stop server" step below is: it
-            # runs the real production settings, so it has to supply the real production
-            # configuration. The suite itself never sees this -- settings_test forces DEBUG on.
+            # DEBUG is off in the "Start and stop server" step below, and the settings then need this
+            # value. The tests do not use it, because settings_test sets DEBUG on.
             ATLASSERVER_SITE_ORIGIN: https://fallingstar-data.com
 
         services:
@@ -157,8 +156,23 @@ jobs:
                   uv run -- coverage xml
 
             - name: Start and stop server
+              env:
+                  # the settings of the production server, and not those of the tests
+                  DJANGO_SETTINGS_MODULE: atlasserver.settings
               run: |
                   atlaswebserver start
                   atlastaskrunner start
+                  # Apache starts also if the application cannot. This page needs the application
+                  # and the database.
+                  curl --fail --silent --show-error --output /dev/null \
+                      --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:8086/forcedphot/stats/
+                  # The supervisor starts a task runner that crashed again after two seconds. Thus the
+                  # number of starts in the log, and not the state of the session, shows a crash.
+                  sleep 10
+                  log=atlasserver/taskrunner/logs/fprunnerlog_latest.txt
+                  cat "$log"
+                  test "$(grep --count 'Starting task runner Python script' "$log")" -eq 1
+                  tmux has-session -t atlastaskrunner
                   atlastaskrunner stop
+                  if tmux has-session -t atlastaskrunner; then exit 1; fi
                   atlaswebserver stop

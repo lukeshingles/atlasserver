@@ -488,7 +488,9 @@ class ForcePhotTaskSerializer(serializers.ModelSerializer[Task]):
         if mpc_name:  # it's an MPC object name
             if not ra_missing or not dec_missing:
                 raise serializers.ValidationError({"mpc_name": "mpc_name was given but RA and Dec were not empty."})
-            if request_type == "SSOSTACK" and ("propermotion_ra" in attrs or "propermotion_dec" in attrs):
+            # Check the values and not the names of the fields. A client can send each field, with null
+            # in it. The task runner also takes 0 as no proper motion.
+            if request_type == "SSOSTACK" and (attrs.get("propermotion_ra") or attrs.get("propermotion_dec")):
                 msg = "Proper motion cannot be used for SSO image stack requests."
                 raise serializers.ValidationError(msg)
         elif request_type == "SSOSTACK":
@@ -573,6 +575,16 @@ class ForcePhotTaskSerializer(serializers.ModelSerializer[Task]):
             "runtime",
             "attempt_count",
         ]
+
+        # The message does not contain the value, because a response cannot encode each string of a
+        # JSON body. The default message of a choice field contains it.
+        extra_kwargs = {
+            "request_type": {
+                "error_messages": {
+                    "invalid_choice": f"request_type must be one of {', '.join(Task.RequestType.values)}."
+                }
+            }
+        }
 
         read_only_fields = [
             "user_id",
