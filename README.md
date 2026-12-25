@@ -95,8 +95,8 @@ except at the time limit of 4 hours. For each other code that is not zero, the t
 result files. The slot log shows each code of this program that is not zero.
 
 A filter on sc01 removes the diagnostic lines from the output of the forced photometry, and the slot
-log shows these lines. A line that has photometry stays. If such a line is not readable, the task
-finishes with an error message, because the light curve is not complete.
+log shows these lines. A line that starts with an MJD stays. If such a line is not a complete row, the
+task finishes with an error message, because the light curve is not complete.
 
 Install the new scripts on sc01 when you deploy a task runner that starts them in a new way. An
 old task runner cannot start a new script. A new task runner starts an old script with no packages.

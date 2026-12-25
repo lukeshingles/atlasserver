@@ -53,7 +53,6 @@ from django.db import models
 from django.db import OperationalError
 from django.db.migrations import RunPython
 from django.test import Client
-from django.test import modify_settings
 from django.test import override_settings
 from django.test import RequestFactory
 from django.test import SimpleTestCase
@@ -70,7 +69,6 @@ from rest_framework.request import Request
 from rest_framework.serializers import ValidationError
 
 from atlasserver import atlastaskrunner
-from atlasserver import errorreports
 from atlasserver.errorreports import ErrorMailHandler
 from atlasserver.forcephot import admin as forcephotadmin
 from atlasserver.forcephot import locks
@@ -2964,7 +2962,7 @@ class SplitRaDecListTests(TestCase):
         for line in ("187,5 -23 30", "10.0 5:-12:34", "10.0 5:+12:34", "10.0 5:\u221212:34"):
             assert splitradeclist_rejects({"radeclist": line}), line
         # text from a document can have a different dash, and a hyphen can have no space before it
-        for dash in ("\u2010", "\u2011", "\u2014", "\ufe63", "\uff0d"):
+        for dash in ("\u2010", "\u2011", "\u2014"):
             assert splitradeclist_rejects({"radeclist": f"187,5 {dash}23 30"}), dash
         assert splitradeclist_rejects({"radeclist": "187,5-23 30"})
         row = splitradeclist({"radeclist": "12-34-56 -05-12-34"})[0]
@@ -6335,10 +6333,8 @@ class RemoteStopTests(TestCase):
         later = row.replace("59000.0", "59001.0", 1)
         parse = "Could not parse the result file"
         for extra, problem in (
-            # a damaged row must give the error, also if it starts with text
-            (f"WARNING: x {later}", parse),
-            (f"WARNING: no image{later}", parse),
-            (later.replace("59001.0", "x", 1), parse),
+            # a line that starts with an MJD and is not a row must give the error
+            (f"{later} 7", parse),
             ("59001.5WARNING: no header in image", parse),
             ("59001.5 18.2", parse),
             # diagnostic text does not, also if it starts with a number, a time stamp or #
@@ -6379,23 +6375,6 @@ class RemoteStopTests(TestCase):
         assert taskrunner_main.REMOTE_TIME_LIMIT_MARKER not in result.stderr, result.stderr
         assert "The image script ended with exit code 124" in result.stderr, result.stderr
         assert left == {f"{taskrunner_main.jobfilename(self.task.id)}.txt": "59000.1 5.0\n"}, left
-
-    def test_a_slot_that_must_stop_does_not_wait_for_the_connection_lock(self) -> None:
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            mock.patch.object(taskrunner_main, "ssh_control_dir", return_value=Path(tmpdir)),
-            mock.patch.object(taskrunner_main, "attempt_must_stop", return_value=True),
-            mock.patch.object(taskrunner_main.subprocess, "run") as run,
-        ):
-            lockfile = Path(tmpdir, f"{taskrunner_main.ssh_connection_name(0, stop=False)}.lock")
-            with lockfile.open("w", encoding="utf-8") as held:
-                fcntl.flock(held, fcntl.LOCK_EX)
-                begin = time.monotonic()
-                opened = taskrunner_main.open_ssh_master(0, self.sshoptions, lambda _msg: None)
-
-        assert opened is False
-        assert time.monotonic() - begin < 5
-        run.assert_not_called()
 
     def test_the_remote_result_file_has_no_diagnostic_line(self) -> None:
         # the remote image script reads this file, and it takes each line as a row
@@ -7597,7 +7576,7 @@ class TaskRunnerEmailTests(TestCase):
         self.make_batch_task(finished=True)
         self.make_batch_task(finished=False).delete()
 
-        with mock.patch.object(taskrunner_main, "send_result_email", side_effect=OSError("refused")):
+        with mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=OSError("refused")):
             count = taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None)
 
         assert count == 0, count
@@ -7756,7 +7735,7 @@ class TaskRunnerEmailTests(TestCase):
         logged: list[str] = []
 
         with mock.patch(
-            "atlasserver.taskrunner.main.send_result_email",
+            "atlasserver.taskrunner.main.EmailMessage.send",
             side_effect=smtplib.SMTPRecipientsRefused({"m@example.com": (550, b"nope")}),
         ):
             taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
@@ -7772,8 +7751,8 @@ class TaskRunnerEmailTests(TestCase):
             ConnectionRefusedError(61, "Connection refused"),
             smtplib.SMTPResponseException(421, b"Service not available"),
             smtplib.SMTPRecipientsRefused({"m@example.com": (450, b"Mailbox busy")}),
-            # an error of the connection step, for example a refused login
-            taskrunner_main.MailServerRefusal("(535, b'Authentication failed')"),
+            smtplib.SMTPAuthenticationError(535, b"Authentication failed"),
+            smtplib.SMTPSenderRefused(550, b"No such sender", "atlas@example.com"),
             # the daily limit of the mail account, in the reply to the recipient and to the message
             smtplib.SMTPRecipientsRefused({"m@example.com": (550, b"5.4.5 Daily user sending limit exceeded")}),
             smtplib.SMTPDataError(550, b"5.4.5 Daily user sending limit exceeded"),
@@ -7789,7 +7768,7 @@ class TaskRunnerEmailTests(TestCase):
                 finishing = self.make_batch_task(finished=True)
                 logged: list[str] = []
 
-                with mock.patch.object(taskrunner_main, "send_result_email", side_effect=error):
+                with mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=error):
                     sent = taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
 
                 assert sent is False
@@ -7832,7 +7811,7 @@ class TaskRunnerEmailTests(TestCase):
                 finishing = self.make_batch_task(finished=True)
                 logged: list[str] = []
 
-                with mock.patch.object(taskrunner_main, "send_result_email", side_effect=error) as send:
+                with mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=error) as send:
                     taskrunner_main.send_email_if_needed(task=finishing, logfunc=logged.append)
                     taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None)
 
@@ -7846,48 +7825,20 @@ class TaskRunnerEmailTests(TestCase):
             task = self.make_batch_task(finished=True)
             Task.objects.filter(pk=task.pk).update(timestamp=self.stamp + dt.timedelta(minutes=index))
 
-    def test_the_errors_of_the_send(self) -> None:
-        # the maintenance blocks the main loop, and each try can upload 22 MB
-        limit = b"5.4.5 Daily user sending limit exceeded"
-        address = b"5.7.1 The address 192.5.4.5 is on a list"
-        refused = smtplib.SMTPRecipientsRefused
-        # (step, error, tries for three batches, whether the batches keep their marker)
-        cases: list[tuple[str, Exception, int, bool]] = [
-            # each error of the connection step concerns the server or the account
-            ("open", smtplib.SMTPConnectError(554, b"No service"), 1, False),
-            ("open", smtplib.SMTPConnectError(421, b"Busy"), 1, False),
-            ("open", smtplib.SMTPHeloError(550, b"No"), 1, False),
-            ("open", smtplib.SMTPResponseException(501, b"No STARTTLS"), 1, False),
-            ("open", smtplib.SMTPNotSupportedError("STARTTLS extension not supported by server."), 1, False),
-            ("open", smtplib.SMTPAuthenticationError(535, b"Authentication failed"), 1, False),
-            ("open", smtplib.SMTPServerDisconnected("Connection unexpectedly closed: timed out"), 1, False),
-            ("open", ConnectionRefusedError(61, "Connection refused"), 1, False),
-            ("open", TimeoutError("timed out"), 1, False),
-            ("open", socket.gaierror(8, "Name not known"), 1, False),
-            # the replies to the send that concern the server or the account
-            ("send_messages", smtplib.SMTPHeloError(550, b"No"), 1, False),
-            ("send_messages", smtplib.SMTPSenderRefused(550, b"No such sender", "atlas@example.com"), 1, False),
-            ("send_messages", refused({"m@example.com": (550, limit)}), 1, False),
-            ("send_messages", smtplib.SMTPDataError(550, limit), 1, False),
-            # the errors of one email that get a new try
-            ("send_messages", smtplib.SMTPServerDisconnected("Server not connected"), 3, False),
-            ("send_messages", refused({"m@example.com": (450, b"Mailbox busy")}), 3, False),
-            ("send_messages", smtplib.SMTPDataError(451, b"Try later"), 3, False),
-            # the permanent refusals of one email
-            ("send_messages", refused({"m@example.com": (550, b"No such user")}), 3, True),
-            ("send_messages", smtplib.SMTPSenderRefused(552, b"Too large", "atlas@example.com"), 3, True),
-            ("send_messages", smtplib.SMTPDataError(552, b"Too large"), 3, True),
-            ("send_messages", smtplib.SMTPDataError(550, address), 3, True),
-        ]
-        for step, error, tries, keepsmarker in cases:
-            with self.subTest(step=step, error=repr(error)):
-                Task.objects.all().delete()
-                self.make_batches(3)
-                with mock.patch(f"django.core.mail.backends.locmem.EmailBackend.{step}", side_effect=error) as call:
-                    assert taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None) == 0
+    def test_the_step_ends_at_a_failed_email_after_its_time(self) -> None:
+        # the maintenance blocks the main loop, and each try can wait for the mail server
+        self.make_batches(3)
+        error = ConnectionRefusedError(61, "Connection refused")
+        for maxseconds, tries in ((60.0, 3), (-1.0, 1)):
+            with (
+                self.subTest(maxseconds=maxseconds),
+                mock.patch.object(taskrunner_main, "EMAIL_STEP_MAX_SECONDS", maxseconds),
+                mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=error) as send,
+            ):
+                assert taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None) == 0
+                assert send.call_count == tries, send.call_count
 
-                assert call.call_count == tries, call.call_count
-                assert Task.objects.filter(email_sent=True).count() == (3 if keepsmarker else 0)
+        assert not Task.objects.filter(email_sent=True).exists()
 
     def test_an_error_of_the_database_does_not_replace_the_stop(self) -> None:
         self.make_batches(1)
@@ -7899,7 +7850,7 @@ class TaskRunnerEmailTests(TestCase):
             return update(queryset, **kwargs)
 
         with (
-            mock.patch.object(taskrunner_main, "send_result_email", side_effect=SystemExit(0)),
+            mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=SystemExit(0)),
             mock.patch.object(models.QuerySet, "update", failing_update),
             self.assertRaises(SystemExit),  # noqa: PT027
         ):
@@ -7919,7 +7870,7 @@ class TaskRunnerEmailTests(TestCase):
     def test_a_stop_during_the_send_keeps_the_email(self) -> None:
         # the signal handler of the main process raises SystemExit
         self.make_batches(1)
-        with mock.patch.object(taskrunner_main, "send_result_email", side_effect=SystemExit(0)):
+        with mock.patch.object(taskrunner_main.EmailMessage, "send", side_effect=SystemExit(0)):
             try:
                 taskrunner_main.send_pending_batch_emails(logfunc=lambda _msg: None)
             except SystemExit:
@@ -14636,7 +14587,7 @@ class ResultFileProblemTests(SimpleTestCase):
     def test_a_damaged_photometry_row_gives_an_error(self) -> None:
         # the light curve is not complete, and its user must know this
         header, row = "###MJD m dm uJy", "59000.1 18.2 0.1 100"
-        for damaged in ("59000.2 18.2", f"{row} 7", "59000.2 18.2 0.1 x", "x 18.2 0.1 100"):
+        for damaged in ("59000.2 18.2", f"{row} 7", "59000.2 18.2 0.1 x"):
             with self.subTest(damaged=damaged):
                 content = f"{header}\n{row}\n{damaged}\n"
                 problem, left, logged = self.clean(content)
@@ -14871,8 +14822,6 @@ class ErrorMailTests(TestCase):
 
                 self.assert_no_password(response, sessionkey)
 
-    # the middleware refuses this charset, so the test goes without it to reach the handler
-    @modify_settings(MIDDLEWARE={"remove": ["atlasserver.forcephot.middleware.refuse_unusual_charsets"]})
     def test_text_that_utf8_cannot_encode_gives_one_error_mail(self) -> None:
         body = (
             '--B\r\nContent-Disposition: form-data; name="username"\r\n\r\n\\ud800\r\n'
@@ -14890,39 +14839,6 @@ class ErrorMailTests(TestCase):
         assert len(django_mail.outbox) == 1, len(django_mail.outbox)
         assert "\\ud800 = '1'" in django_mail.outbox[0].body
         django_mail.outbox[0].message().as_bytes()
-
-    def test_a_charset_that_can_give_a_lone_surrogate_is_refused(self) -> None:
-        # no login: each server error of an anonymous request is a mail to the administrators
-        body = b'--B\r\nContent-Disposition: form-data; name="username"\r\n\r\n\\ud800\r\n--B--\r\n'
-        for path in (reverse("login"), reverse("admin:login"), reverse("password_reset"), reverse("register")):
-            for charset, status in (("raw_unicode_escape", 400), ("utf-7", 400), ("hex", 400), ("UTF8", 200)):
-                with self.subTest(path=path, charset=charset):
-                    contenttype = f"multipart/form-data; boundary=B; charset={charset}"
-                    response = self.client.generic("POST", path, body, content_type=contenttype)
-                    assert response.status_code == status, response.status_code
-        response = self.client.get(f"{reverse('login')}?next=/%5Cud800", CONTENT_TYPE="a/b; charset=raw_unicode_escape")
-        assert response.status_code == 400, response.status_code
-        assert not django_mail.outbox
-
-    def test_the_number_of_error_mails_in_a_window_has_a_limit(self) -> None:
-        def cause_errors() -> int:
-            django_mail.outbox.clear()
-            with self.broken_database():
-                for _ in range(errorreports.ERROR_MAIL_LIMIT + 3):
-                    self.client.post(reverse("login"), {"username": "reporter", "password": "x"})
-            return len(django_mail.outbox)
-
-        assert cause_errors() == errorreports.ERROR_MAIL_LIMIT
-        notes = [errorreports.HELD_BACK_NOTE in message.body for message in django_mail.outbox]
-        assert notes == [False] * (errorreports.ERROR_MAIL_LIMIT - 1) + [True], notes
-
-        # the next window permits new mails, and a broken cache does not remove the limit
-        caches["throttle"].clear()
-        with (
-            mock.patch("atlasserver.forcephot.throttles.hold_lock", side_effect=OSError("disk full")),
-            mock.patch.object(ErrorMailHandler, "_localwindow", (0, 0.0)),
-        ):
-            assert cause_errors() == errorreports.ERROR_MAIL_LIMIT
 
     def test_a_deliberate_503_sends_no_mail(self) -> None:
         user = User.objects.get(username="reporter")

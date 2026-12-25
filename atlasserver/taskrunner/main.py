@@ -29,7 +29,6 @@ from signal import SIGTERM
 import django
 from django.conf import settings
 from django.core.mail import EmailMessage
-from django.core.mail import mailers
 from django.db import close_old_connections
 from django.db import DatabaseError
 from django.db import InterfaceError
@@ -157,25 +156,14 @@ REMOTE_COMMAND_FAILED_CODES: range = range(REMOTE_TIME_LIMIT_CODE, 193)
 REMOTE_FAILED_MARKER: t.Final = "atlasserver-command-failed"
 REMOTE_TIME_LIMIT_MARKER: t.Final = "atlasserver-time-limit"
 
-# An awk program that prints the header, the photometry rows, and the damaged rows. The other lines
-# are diagnostic text. They go to stderr, and thus to the log of the slot. A file with no header or
-# with no row keeps its text, because the text then says why there is no photometry.
-# The conditions of `keep` agree with is_photometry_row and has_photometry.
+# An awk program that keeps the header and the lines that start with an MJD. The other lines are
+# diagnostic text. They go to stderr, and thus to the log of the slot. A file with no such line keeps
+# its text, because the text then says why there is no photometry. has_photometry has the same rule.
 KEEP_PHOTOMETRY_AWK: t.Final = (
-    r"function number(x) {return x ~ /^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$/ || "
-    r"x ~ /^[-+]?([nN][aA][nN]|[iI][nN][fF]([iI][nN][iI][tT][yY])?)$/} "
-    r"{line[NR] = $0} "
-    r'!header {names = $0; sub(/^#+/, "", names); columns = split(names, name); mjd = 0; ujy = 0; '
-    r'for (i = columns; i > 0; i--) {if (name[i] == "MJD") mjd = i; if (name[i] == "uJy") ujy = i} '
-    r"if (mjd && ujy) header = NR} "
-    r"END {if (header) print line[header]; "
-    r"for (n = 1; n <= NR; n++) if (header && n != header) {"
-    r"fields = split(line[n], field); numbers = 0; for (i = 1; i <= fields; i++) numbers += number(field[i]); "
-    r"row = (fields == columns && number(field[mjd]) && number(field[ujy])); rows += row; "
-    r"keep[n] = (row || 2 * numbers >= columns || 2 * numbers > fields || "
-    r"field[1] ~ /^[0-9][0-9][0-9][0-9][0-9][.][0-9]/)} "
-    r"for (n = 1; n <= NR; n++) if (n != header) {"
-    r'if (rows && !keep[n]) print line[n] | "cat 1>&2"; else print line[n]}}'
+    r"/MJD/ && /uJy/ {print; next} "
+    r"/^[ \t]*[0-9][0-9][0-9][0-9][0-9][.]/ {print; rows++; next} "
+    r"{text[count++] = $0} "
+    r'END {for (i = 0; i < count; i++) if (rows) print text[i] | "cat 1>&2"; else print text[i]}'
 )
 
 # The directory on sc01 that holds the files of the tasks.
@@ -205,6 +193,9 @@ SENDING_LIMIT_STATUS: t.Final = "5.4.5"
 
 # The code of the reply to an email that is larger than the limit of the mail server.
 MESSAGE_TOO_LARGE_CODE: t.Final = 552
+
+# The time after which send_pending_batch_emails sends no more emails if an email does not go.
+EMAIL_STEP_MAX_SECONDS: float = 60.0
 
 # How long an image request that does not finish keeps the row of its parent; see remove_old_tasks.
 IMAGEREQUEST_MAX_AGE_DAYS: int = 31
@@ -366,10 +357,6 @@ def ssh_options(
     ]
 
 
-# How long a slot waits between two tries for the lock of its ssh connection.
-SSH_LOCK_POLL_SECONDS: float = 0.2
-
-
 def open_ssh_master(
     slotid: int, sshoptions: t.Sequence[str], logfunc: t.Callable[[t.Any], None], *, stop: bool = False
 ) -> bool:
@@ -393,19 +380,7 @@ def open_ssh_master(
         # file. The lock ends when the file closes, and also when this process ends.
         lockfd = os.open(lockfile, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(lockfd) as flock:
-            # A slot of the group can hold the lock for the full time of a connection try. A slot
-            # that must stop does not wait for it. The stop connection has no such check, because
-            # the stop of a remote command needs it.
-            while True:
-                try:
-                    fcntl.flock(flock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if not stop and attempt_must_stop():
-                        return False
-                    time.sleep(SSH_LOCK_POLL_SECONDS)
-            if not stop and attempt_must_stop():
-                return False
+            fcntl.flock(flock, fcntl.LOCK_EX)
 
             # the check asks only the local master, so it makes no connection
             check = subprocess.run(
@@ -880,17 +855,9 @@ def is_number(text: str) -> bool:
     return True
 
 
-def has_photometry(line: str, columns: t.Sequence[str]) -> bool:
-    """Return whether a line that is not a photometry row has photometry, e.g. a row that is cut.
-
-    Such a line starts with an MJD, or more than half of its fields are numbers, or the count of its
-    numbers is half of the columns or more. KEEP_PHOTOMETRY_AWK has the same conditions.
-    """
-    fields = line.split()
-    numbers = sum(map(is_number, fields))
-    return (
-        2 * numbers >= len(columns) or 2 * numbers > len(fields) or re.match(r"[0-9]{5}\.[0-9]", fields[0]) is not None
-    )
+def has_photometry(line: str) -> bool:
+    """Return whether a line that is not a photometry row starts with an MJD, e.g. a row that is cut."""
+    return re.match(r"\s*[0-9]{5}\.", line) is not None
 
 
 def is_photometry_row(line: str, columns: t.Sequence[str]) -> bool:
@@ -941,7 +908,7 @@ def clean_result_file(localresultfile: Path, logfunc: t.Callable[[t.Any], None])
     for line in lines[:headerindex] + lines[headerindex + 1 :]:
         (rows if is_photometry_row(line, columns) else removed).append(line)
 
-    if damaged := [line for line in removed if has_photometry(line, columns)]:
+    if damaged := [line for line in removed if has_photometry(line)]:
         logfunc(f"ERROR: {len(damaged)} photometry lines of {localresultfile.name} are not readable:")
         for line in damaged[:10]:
             logfunc(f"  {line[:200]}")
@@ -1471,69 +1438,26 @@ def is_too_large_reply(ex: Exception) -> bool:
     return isinstance(ex, smtplib.SMTPSenderRefused) and ex.smtp_code == MESSAGE_TOO_LARGE_CODE
 
 
-class MailServerRefusal(Exception):  # noqa: N818
-    """The mail server refuses each email of this server for now; see refuses_each_email."""
-
-
-def refuses_each_email(ex: Exception) -> bool:
-    """Return True if the error concerns the mail server or the mail account, and not one email.
-
-    send_result_email raises MailServerRefusal for each error of the connection step: no connection,
-    a time limit, a refused greeting, a refused TLS connection, or a refused login. That step has no
-    data of an email, so the next email gets the same error.
-
-    After that step, smtplib reports a time limit as SMTPServerDisconnected. That error is not in this
-    group, because one large email can get it each time. An email that is too large is not in this
-    group either; see is_too_large_reply.
-    """
-    if isinstance(ex, smtplib.SMTPRecipientsRefused):
-        return any(is_daily_limit_reply(message) for _code, message in ex.recipients.values())
-
-    if isinstance(ex, smtplib.SMTPResponseException) and is_daily_limit_reply(ex.smtp_error):
-        return True
-
-    return not is_too_large_reply(ex) and isinstance(
-        ex, (MailServerRefusal, smtplib.SMTPHeloError, smtplib.SMTPSenderRefused)
-    )
-
-
 def email_refusal_is_permanent(ex: Exception) -> bool:
     """Return True if the mail server refused this one email with a permanent reply (a 5xx code).
 
-    A new try of such an email gets the same refusal, and the maintenance tries each hour. Thus the
-    batch keeps its marker. Examples are an address that does not exist and an email that is too large.
+    These are a refusal of each recipient, a refusal of the message data, and an email that is too
+    large. A new try gets the same refusal, and the maintenance tries each hour. Thus the batch keeps
+    its marker.
 
-    Each other error gets a new try, because it can go away. Examples are:
-
-    - an error that concerns each email, also with a 5xx code; see refuses_each_email;
-    - a temporary reply (a 4xx code);
-    - a connection that closed, or a time limit, during the send;
-    - an attachment that went before the attachment step.
+    Each other error gets a new try, because it can go away. Examples are no connection, a refused
+    login, a temporary reply (a 4xx code), and the daily sending limit of the mail account.
     """
-    if refuses_each_email(ex):
-        return False
-
     if isinstance(ex, smtplib.SMTPRecipientsRefused):
-        codes = [code for code, _message in ex.recipients.values()]
-        return bool(codes) and all(500 <= code < 600 for code in codes)
+        replies = list(ex.recipients.values())
+        return bool(replies) and all(
+            500 <= code < 600 and not is_daily_limit_reply(message) for code, message in replies
+        )
 
-    return isinstance(ex, smtplib.SMTPResponseException) and 500 <= ex.smtp_code < 600
+    if isinstance(ex, smtplib.SMTPDataError):
+        return 500 <= ex.smtp_code < 600 and not is_daily_limit_reply(ex.smtp_error)
 
-
-def send_result_email(message: EmailMessage) -> None:
-    """Send the message, and raise MailServerRefusal if the connection step fails.
-
-    The connection step is separate from the send, because its errors concern each email. The classes
-    of the errors do not show the step: smtplib raises SMTPServerDisconnected in both steps.
-    """
-    try:
-        connection = mailers.default
-        connection.open()
-    except Exception as ex:
-        raise MailServerRefusal(str(ex)) from ex
-
-    with contextlib.closing(connection):
-        connection.send_messages([message])
+    return is_too_large_reply(ex)
 
 
 def remove_email_marker(taskids: t.Collection[int], logfunc: t.Callable[[t.Any], None]) -> None:
@@ -1548,11 +1472,10 @@ def remove_email_marker(taskids: t.Collection[int], logfunc: t.Callable[[t.Any],
         logfunc(f"ERROR: could not remove the email marker of the batch: {ex}")
 
 
-def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
+def send_email_if_needed(task, logfunc) -> bool:
     """Send an email to the user if requested and all tasks in the batch are finished.
 
-    Return True if this call sent the email. With `raise_refusal`, raise MailServerRefusal if the mail
-    server refuses each email for now.
+    Return True if this call sent the email.
     """
     if task.from_api:
         logfunc("An API task gets no email")
@@ -1641,9 +1564,9 @@ def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
                         attach_size_mb += filesize_mb
                         message.attach_file(str(attachment))
 
-            send_result_email(message)
+            message.send()
             keepmarker = True
-        except Exception as ex:
+        except Exception as ex:  # noqa: BLE001 (the slot process must continue; see above)
             keepmarker = email_refusal_is_permanent(ex)
             logfunc(
                 f"ERROR: could not send email to {task.user.email}: {ex}. "
@@ -1653,8 +1576,6 @@ def send_email_if_needed(task, logfunc, raise_refusal: bool = False) -> bool:
                     else "The maintenance tries again within an hour."
                 )
             )
-            if raise_refusal and refuses_each_email(ex):
-                raise MailServerRefusal(str(ex)) from ex
             return False
         finally:
             # Also after a stop of the task runner during the maintenance; see handler. The server can
@@ -1686,8 +1607,8 @@ def send_pending_batch_emails(logfunc=log_general, heartbeat: t.Callable[[], Non
     not get a second email.
 
     `heartbeat` is called before each send, as in remove_old_tasks: each send waits for the mail
-    server, and this runs in the main loop. For the same reason, this step ends when the mail server
-    refuses each email. The next maintenance tries again.
+    server, and this runs in the main loop. For the same reason, this step ends at the first email
+    that does not go after EMAIL_STEP_MAX_SECONDS. The next maintenance tries again.
     """
     # a batch that still has an unfinished task gets its email when a slot finishes that task
     unfinished = Task.objects.filter(
@@ -1715,6 +1636,7 @@ def send_pending_batch_emails(logfunc=log_general, heartbeat: t.Callable[[], Non
     # one email for each batch: MySQL has no DISTINCT ON, so the first task of each batch is kept here
     batches: set[tuple[int, dt.datetime]] = set()
     sent = 0
+    started = time.monotonic()
     for task in candidates:
         batch = (task.user_id, task.timestamp)
         if batch in batches:
@@ -1723,11 +1645,10 @@ def send_pending_batch_emails(logfunc=log_general, heartbeat: t.Callable[[], Non
 
         if heartbeat is not None:
             heartbeat()
-        try:
-            if send_email_if_needed(task=task, logfunc=logfunc, raise_refusal=True):
-                sent += 1
-        except MailServerRefusal:
-            logfunc("ERROR: the mail server refuses each email, so the other batches wait for the next maintenance")
+        if send_email_if_needed(task=task, logfunc=logfunc):
+            sent += 1
+        elif time.monotonic() - started > EMAIL_STEP_MAX_SECONDS:
+            logfunc("ERROR: the emails are slow or fail, so the other batches wait for the next maintenance")
             break
 
     return sent

@@ -124,8 +124,6 @@ INSTALLED_APPS = [
 # rather than through LOGGING below, so leaving it installed and filtering the log is not an option.
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
-    # before each middleware and view that reads the fields of the request
-    "atlasserver.forcephot.middleware.refuse_unusual_charsets",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
