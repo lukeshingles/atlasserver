@@ -10,7 +10,6 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 import os
 import platform
 from pathlib import Path
-from typing import Any
 from typing import cast
 
 from django.core.exceptions import ImproperlyConfigured
@@ -407,27 +406,21 @@ SPECTACULAR_SETTINGS = {
     "SCHEMA_PATH_PREFIX": "/",
 }
 
-_SMTP_MAILER: dict[str, Any] = {
-    "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
-    "OPTIONS": {
-        "host": "smtp.gmail.com",
-        "port": 587,
-        "use_tls": True,
-        # admin error mail is sent synchronously from the request thread, so without a timeout
-        # an unreachable mail server holds that worker (and eventually the whole pool)
-        # indefinitely
-        "timeout": 10,
-        "username": os.environ.get("ATLASSERVER_EMAIL_HOST_USER"),
-        "password": os.environ.get("ATLASSERVER_EMAIL_HOST_PASSWORD"),
-    },
-}
-
 MAILERS = {
-    # the callers catch the error of this mailer, for example to refuse a registration with no email
-    "default": _SMTP_MAILER,
-    # The error reports of the mail_admins handler. ErrorMailHandler lets no error out. With this
-    # option, an error of the mail server also writes no traceback to the log of Apache.
-    "admins": {**_SMTP_MAILER, "OPTIONS": {**_SMTP_MAILER["OPTIONS"], "fail_silently": True}},
+    "default": {
+        "BACKEND": "django.core.mail.backends.smtp.EmailBackend",
+        "OPTIONS": {
+            "host": "smtp.gmail.com",
+            "port": 587,
+            "use_tls": True,
+            # admin error mail is sent synchronously from the request thread, so without a timeout
+            # an unreachable mail server holds that worker (and eventually the whole pool)
+            # indefinitely
+            "timeout": 10,
+            "username": os.environ.get("ATLASSERVER_EMAIL_HOST_USER"),
+            "password": os.environ.get("ATLASSERVER_EMAIL_HOST_PASSWORD"),
+        },
+    },
 }
 
 SERVER_EMAIL = os.environ.get("ATLASSERVER_EMAIL_HOST_USER")
@@ -482,7 +475,6 @@ LOGGING = {
             # The HTML part shows the local variables of each frame. These can be a password, an API
             # token or a session key. The text part has the traceback and no local variables.
             "include_html": False,
-            "using": "admins",
         },
         "file": {
             "level": "ERROR",

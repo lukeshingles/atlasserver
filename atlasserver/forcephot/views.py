@@ -187,6 +187,9 @@ PDF_PLOT_FAILURE_SECONDS: t.Final = 60 * 60 * 24
 # server. Thus the time is short.
 PDF_PLOT_DIED_SECONDS: t.Final = 60 * 5
 
+# the record of such a render in the cache; see _pause_pdfplot
+PDF_PLOT_PAUSED: t.Final = "paused"
+
 logger = logging.getLogger(__name__)
 
 # MySQL error 1213: InnoDB rolls the transaction back to break a deadlock. MySQL tells the client
@@ -281,16 +284,9 @@ def path_only(view):
     return wrapper
 
 
-def has_entity_tag(request: Request) -> bool:
-    """Return whether the answer to a request is only a function of the parts of get_tasklist_etag.
-
-    The page of the browsable API also contains the login state, the forms with their CSRF token and
-    the static files of the release. A 304 for that page keeps the page from before a login.
-    """
-    return request.accepted_renderer.format != "api"
-
-
-def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, shows_owner_fields: bool = True) -> str:
+def get_tasklist_etag(
+    request, user_id: int, *, min_queuepos_relative: int, shows_owner_fields: bool = True
+) -> str | None:
     """Return an etag that changes whenever anything the given user's task pages show changes.
 
     `shows_owner_fields` says which of the two bodies this tag describes. The serializer keeps
@@ -307,7 +303,14 @@ def get_tasklist_etag(request, user_id: int, *, min_queuepos_relative: int, show
     before fetching or serialising anything. It also covers state that a page's own rows do not,
     such as an IMGZIP child finishing when it is reported on its parent's row but paginated
     elsewhere.
+
+    The page of the browsable API has no tag, and the result is then None. That page also contains
+    the login state, the forms with their CSRF token and the static files of the release. A 304 for
+    it keeps the page from before a login.
     """
+    if request.accepted_renderer.format == "api":
+        return None
+
     # one aggregate query for all of it. task_modified_datetime (auto_now) covers edits that change
     # none of the other timestamps, and the count covers deletions, which move no timestamp at all.
     # calculate_queue_positions() writes task_modified_datetime explicitly for the same reason: it
@@ -659,14 +662,12 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         # aggregates. A full answer also needs a count, a page fetch, a prefetch, and a full
         # serialisation. The entity tag and the serializer both use this first aggregate.
         queueoffset = Task.min_queuepos_relative()
-        headers: dict[str, str] = {}
-        if has_entity_tag(request):
-            etag = get_tasklist_etag(request, userpk, min_queuepos_relative=queueoffset)
-            headers["ETag"] = etag
-            # get_conditional_response applies the weak comparison and accepts a list of tags, which
-            # a plain string equality did not: a client that sent W/"..." never got its 304
-            if (notmodified := get_conditional_response(request, etag=etag)) is not None:
-                return notmodified
+        etag = get_tasklist_etag(request, userpk, min_queuepos_relative=queueoffset)
+        headers = {"ETag": etag} if etag else {}
+        # get_conditional_response applies the weak comparison and accepts a list of tags, which
+        # a plain string equality did not: a client that sent W/"..." never got its 304
+        if etag and (notmodified := get_conditional_response(request, etag=etag)) is not None:
+            return notmodified
 
         page = self.paginate_queryset(listqueryset)
 
@@ -700,17 +701,15 @@ class ForcePhotTaskViewSet(viewsets.ModelViewSet[Task]):
         # the detail view is readable by anyone, so the body depends on who is asking; the list
         # is scoped to the requester, so its body is always the owner's
         queueoffset = Task.min_queuepos_relative()
-        headers: dict[str, str] = {}
-        if has_entity_tag(request):
-            etag = get_tasklist_etag(
-                request,
-                instance.user_id,
-                shows_owner_fields=instance.is_owned_by(request.user),
-                min_queuepos_relative=queueoffset,
-            )
-            headers["ETag"] = etag
-            if (notmodified := get_conditional_response(request, etag=etag)) is not None:
-                return notmodified
+        etag = get_tasklist_etag(
+            request,
+            instance.user_id,
+            shows_owner_fields=instance.is_owned_by(request.user),
+            min_queuepos_relative=queueoffset,
+        )
+        headers = {"ETag": etag} if etag else {}
+        if etag and (notmodified := get_conditional_response(request, etag=etag)) is not None:
+            return notmodified
 
         # The row again, after the aggregates of the ETag. A write that commits between the first
         # read and the ETag is then in the body too. An older body with the newer ETag gets a 304
@@ -2550,33 +2549,19 @@ def _pdfplot_unavailable() -> HttpResponse:
     queue page) has no reason to retry a 404, whereas this is very likely to succeed shortly.
     """
     return HttpResponse(
-        "The PDF plot for this task is still being generated. Please try again shortly.",
+        "The PDF plot for this task is not ready. Please try again shortly.",
         status=503,
         headers={"Retry-After": "30"},
-    )
-
-
-def _pdfplot_paused(retrytime: float) -> HttpResponse:
-    """Tell the client that the last render did not complete, and that a new one can start at `retrytime`.
-
-    A 404 is wrong here too: the cause is usually not the data file, and a later render can succeed.
-    """
-    return HttpResponse(
-        "The server could not complete the PDF plot for this task. Please try again in a few minutes.",
-        status=503,
-        headers={"Retry-After": str(max(1, math.ceil(retrytime - time.time())))},
     )
 
 
 def _pause_pdfplot(taskid: int) -> HttpResponse:
     """Permit no new render of this plot for PDF_PLOT_DIED_SECONDS, and return the answer that says so.
 
-    The record of the failure is the time.time() of the next permitted render. The record of a render
-    that ended with no file is True; see _render_pdfplot.
+    The record of a render that ended with no file is True; see _render_pdfplot.
     """
-    retrytime = time.time() + PDF_PLOT_DIED_SECONDS
-    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), retrytime, timeout=PDF_PLOT_DIED_SECONDS)
-    return _pdfplot_paused(retrytime)
+    caches["taskderived"].set(pdfplot_failed_cachekey(taskid), PDF_PLOT_PAUSED, timeout=PDF_PLOT_DIED_SECONDS)
+    return _pdfplot_unavailable()
 
 
 def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpResponse | None:
@@ -2655,8 +2640,8 @@ def taskpdfplot(request, taskid):
         # request is the output of the stack script, and the plotter makes no PDF of it.
         if not pdfpath.is_file() and item.request_type == Task.RequestType.FP and not item.error_msg:
             failure = caches["taskderived"].get(pdfplot_failed_cachekey(taskid))
-            if isinstance(failure, float):
-                return _pdfplot_paused(failure)
+            if failure == PDF_PLOT_PAUSED:
+                return _pdfplot_unavailable()
             if not failure and (refusal := _render_pdfplot(taskid, resultfilepath, pdfpath)) is not None:
                 return refusal
 
