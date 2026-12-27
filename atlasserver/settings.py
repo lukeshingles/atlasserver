@@ -429,6 +429,8 @@ DEFAULT_FROM_EMAIL = os.environ.get("ATLASSERVER_EMAIL_HOST_USER")
 GEOIP_PATH = Path(__file__).parent
 
 
+DEFAULT_EXCEPTION_REPORTER_FILTER = "atlasserver.errorreports.PostedSecretsFilter"
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
@@ -438,6 +440,9 @@ LOGGING = {
         },
         "require_debug_true": {
             "()": "django.utils.log.RequireDebugTrue",
+        },
+        "not_unavailable": {
+            "()": "atlasserver.errorreports.UnavailableFilter",
         },
     },
     "formatters": {
@@ -464,10 +469,12 @@ LOGGING = {
         },
         "mail_admins": {
             "level": "ERROR",
-            "filters": ["require_debug_false"],
+            "filters": ["require_debug_false", "not_unavailable"],
             # Django logs a 404 at WARNING, so this handler at ERROR sends no mail for one
-            "class": "django.utils.log.AdminEmailHandler",
-            "include_html": True,
+            "class": "atlasserver.errorreports.ErrorMailHandler",
+            # The HTML part shows the local variables of each frame. These can be a password, an API
+            # token or a session key. The text part has the traceback and no local variables.
+            "include_html": False,
         },
         "file": {
             "level": "ERROR",
@@ -478,7 +485,8 @@ LOGGING = {
     },
     "loggers": {
         "django": {
-            "handlers": ["console", "mail_admins", "file"],
+            # the file first: a slow mail server must not delay the record of the error
+            "handlers": ["console", "file", "mail_admins"],
             "level": "INFO",
         },
         # this project's own modules. Without an entry here they inherit a root logger that has no

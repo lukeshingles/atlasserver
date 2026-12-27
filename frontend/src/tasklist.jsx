@@ -377,8 +377,9 @@ const TaskPlot = React.memo(function TaskPlot({ taskid, taskurl }) {
 function useTimeElapsed(taskdata) {
     const running = taskdata.starttimestamp != null && taskdata.finishtimestamp == null;
 
+    // not below zero: the clock of the browser can be behind the clock of the server
     const secondsSinceStart = () =>
-        ((new Date().getTime() - new Date(taskdata.starttimestamp).getTime()) / 1000.).toFixed(0);
+        Math.max(0, (new Date().getTime() - new Date(taskdata.starttimestamp).getTime()) / 1000.).toFixed(0);
 
     const [timeelapsed, setTimeelapsed] = React.useState(() => (running ? secondsSinceStart() : -1));
 
@@ -620,7 +621,7 @@ export const Task = React.memo(function Task(props) {
 
     if (task.request_type == 'IMGZIP') {
         const imagetype = task.use_reduced ? 'reduced' : 'difference';
-        taskbox.push(<p key="imgrequestnote">Up to the first 1000 {imagetype} images will be retrieved. The image request and download link may expire after one week.</p>);
+        taskbox.push(<p key="imgrequestnote">This request retrieves a maximum of 1000 {imagetype} images. The server deletes this image request and its ZIP file 14 days after the request finishes.</p>);
     }
 
     // What the task is, as label and value pairs rather than a run of sentences: down a list of

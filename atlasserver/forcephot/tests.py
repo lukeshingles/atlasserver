@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import signal
+import smtplib
 import socket
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import threading
 import time
 import tomllib
 import typing as t
+import unittest
 import urllib.error
 import urllib.parse
 from multiprocessing import Process
@@ -37,6 +39,7 @@ from django.contrib import admin
 # the project uses the default user model, and the concrete class is needed for typing
 from django.contrib.admin.models import CHANGE
 from django.contrib.admin.models import LogEntry
+from django.contrib.auth.hashers import PBKDF2PasswordHasher
 from django.contrib.auth.models import Group
 from django.contrib.auth.models import Permission
 from django.contrib.auth.models import User
@@ -55,15 +58,18 @@ from django.test import RequestFactory
 from django.test import SimpleTestCase
 from django.test import TestCase
 from django.test import TransactionTestCase
+from django.test.client import MULTIPART_CONTENT
 from django.test.utils import CaptureQueriesContext
 from django.urls import resolve
 from django.urls import reverse
 from django.utils import formats
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
+from rest_framework.request import Request
 from rest_framework.serializers import ValidationError
 
 from atlasserver import atlastaskrunner
+from atlasserver.errorreports import ErrorMailHandler
 from atlasserver.forcephot import admin as forcephotadmin
 from atlasserver.forcephot import locks
 from atlasserver.forcephot import misc
@@ -664,6 +670,18 @@ class FairShareQueueTests(TestCase):
         records = list(UsageDay.objects.filter(user=self.light))
         assert sum(record.tasks for record in records) == 1
         assert abs(sum(record.seconds for record in records) - 100.0) < 1e-6, records
+
+    def test_a_delete_with_an_old_instance_archives_a_task_that_finished(self) -> None:
+        # the statistics count the finished tasks, also the tasks that a user deleted
+        (task,) = self.add_queued(self.light, 1)
+        old = Task.objects.get(pk=task.pk)
+        taskrunner_main.mark_finished(task, error_msg=None)
+
+        old.delete()
+
+        row = Task.objects.get(pk=task.pk)
+        assert row.is_archived
+        assert row.finishtimestamp == task.finishtimestamp
 
     def test_a_deleted_task_with_no_attempt_leaves_no_row(self) -> None:
         queued, finished = self.add_queued(self.light, 2)
@@ -2859,6 +2877,63 @@ class SplitRaDecListTests(TestCase):
     def test_non_string_radeclist_is_rejected(self) -> None:
         assert splitradeclist_rejects({"radeclist": ["10.0 20.0"]})
 
+    def test_a_value_with_no_seconds_is_refused(self) -> None:
+        # astrocalc takes the decimal point as a separator, and reads 12:30.5 as 12 h 30 min 5 s
+        for line in ("12:30.5 +45:30.5", "12:30:05 +45:30.5", "12:30.5 45.5", "12h30.5s 45.5", "1.50:30 45.5"):
+            assert splitradeclist_rejects({"radeclist": line}), line
+            ra, dec = line.split()
+            assert splitradeclist_rejects({"ra": ra, "dec": dec, "radeclist": ""}), line
+
+    def test_the_sexagesimal_forms_are_read(self) -> None:
+        for line in (
+            "12:30:05.5 +45:30:05.5",
+            "12h30m05.5s,+45d30m05.5",
+            "12 30 05.5 +45 30 05.5",
+            "12 30 05.5, 45 30 05.5",
+        ):
+            row = splitradeclist({"radeclist": line})[0]
+            assert abs(row["ra"] - 187.522917) < 1e-5, (line, row)
+            assert abs(row["dec"] - 45.501528) < 1e-5, (line, row)
+        assert splitradeclist({"radeclist": "0:00:00 -00:30:00"})[0]["dec"] == -0.5
+
+    def test_dots_can_separate_the_three_numbers(self) -> None:
+        for line in ("12:34:56.78 +05.12.34.5", "12.34.56.78 +05.12.34.5"):
+            row = splitradeclist({"radeclist": line})[0]
+            assert abs(row["ra"] - 188.736583) < 1e-5, (line, row)
+            assert abs(row["dec"] - 5.209583) < 1e-5, (line, row)
+        # this can also be 12 h 34.5 min
+        assert splitradeclist_rejects({"radeclist": "12.34.5 +05:12:34"})
+
+    def test_a_sign_between_the_numbers_is_refused(self) -> None:
+        # astrocalc ignores this sign, and the first line then gives Dec +5.39
+        for line in ("187,5 -23 30", "10.0 5:-12:34", "10.0 5:+12:34", "10.0 5:\u221212:34"):
+            assert splitradeclist_rejects({"radeclist": line}), line
+        # text from a document can have a different dash, and a hyphen can have no space before it
+        for dash in ("\u2010", "\u2011", "\u2014"):
+            assert splitradeclist_rejects({"radeclist": f"187,5 {dash}23 30"}), dash
+        assert splitradeclist_rejects({"radeclist": "187,5-23 30"})
+        row = splitradeclist({"radeclist": "12-34-56 -05-12-34"})[0]
+        assert abs(row["dec"] + 5.209444) < 1e-5, row
+
+    def test_the_poles_are_valid_and_a_value_out_of_range_is_not(self) -> None:
+        assert [row["dec"] for row in splitradeclist({"radeclist": "10.0 90\n10.0 -90.0"})] == [90.0, -90.0]
+        assert splitradeclist({"ra": 1.0, "dec": -90, "radeclist": ""})[0]["dec"] == -90.0
+        for line in ("10.0 90.1", "360.1 10.0", "-1 10.0", "nan 10.0", "10.0 inf", "25:00:00 10.0"):
+            assert splitradeclist_rejects({"radeclist": line}), line
+
+    def test_a_value_that_no_response_can_contain_gives_a_validation_error(self) -> None:
+        self.client.force_login(User.objects.create_user(username="odd", email="odd@example.com"))
+        for body in (
+            '{"radeclist": "\\ud800 10.0"}',
+            '{"ra": "\\ud800", "dec": 1.0, "radeclist": ""}',
+            '{"ra": 1' + "0" * 400 + ', "dec": 1.0, "radeclist": ""}',
+            '{"ra": [1], "dec": {}, "radeclist": ""}',
+        ):
+            response = self.client.post(
+                reverse("task-list"), body, content_type="application/json", headers={"accept": "application/json"}
+            )
+            assert response.status_code == 400, (body[:40], response.status_code)
+
     def test_zero_ra_and_dec_fields_are_kept(self) -> None:
         datalist = splitradeclist({"ra": 0.0, "dec": 0.0, "radeclist": "10.0 20.0"})
         assert len(datalist) == 2
@@ -2892,9 +2967,9 @@ class PaginationTests(TestCase):
         assert len(self.get_json(reverse("task-list"), pagesize=20)["results"]) == 20
 
     def test_walking_backwards_with_tied_ordering_values(self) -> None:
-        # tasks from one radeclist submission share a timestamp, so paging back under
-        # ?ordering=timestamp exercises offset cursors: the pk tiebreaker keeps tied rows in a
-        # deterministic order, and the position arithmetic must count the offset correctly
+        # Tasks from one radeclist submission share a timestamp. Thus a page boundary under
+        # ?ordering=timestamp is between tied rows. The pk tiebreaker keeps them in a deterministic
+        # order, and the cursor has the id of the boundary.
         Task.objects.all().delete()
         now = timezone.now()
         for batch in range(3):
@@ -2910,7 +2985,7 @@ class PaginationTests(TestCase):
             page = self.get_json(page["next"])
             pages.append(page)
         for forwardpage in pages:
-            # forward positions must count the offset cursors that tied values produce
+            # forward positions must count the tied rows of the earlier pages
             assert forwardpage["pagefirsttaskposition"] == len(allids), (forwardpage["pagefirsttaskposition"], allids)
             allids.extend(row["id"] for row in forwardpage["results"])
         assert len(allids) == 27
@@ -2928,6 +3003,54 @@ class PaginationTests(TestCase):
             assert page["pagefirsttaskposition"] == startpos, (page["pagefirsttaskposition"], startpos)
 
         assert page["results"][0]["id"] == allids[0], "the backward walk must reach the first page"
+
+    def test_each_previous_link_gives_the_page_directly_before(self) -> None:
+        # one submission has one timestamp, and here its tasks are on more than one page
+        Task.objects.all().delete()
+        now = timezone.now()
+        for batch, size in enumerate((2, 9, 1, 7)):
+            for _ in range(size):
+                Task.objects.create(user=self.user, ra=1.0, dec=2.0, timestamp=now + dt.timedelta(minutes=batch))
+        self.client.force_login(self.user)
+
+        for ordering in ("timestamp", "-timestamp", "timestamp,-id", "-timestamp,id", "id", "-id"):
+            page = self.get_json(reverse("task-list"), pagesize=4, ordering=ordering)
+            pages = [page]
+            while page["next"]:
+                page = self.get_json(page["next"])
+                pages.append(page)
+            allids = [row["id"] for forwardpage in pages for row in forwardpage["results"]]
+            assert len(allids) == len(set(allids)) == 19, (ordering, allids)
+            assert len(pages) == 5, ordering
+
+            for number, forwardpage in reversed(list(enumerate(pages))[1:]):
+                back = self.get_json(forwardpage["previous"])
+                assert back["results"] == pages[number - 1]["results"], (ordering, number)
+                assert back["pagefirsttaskposition"] == 4 * (number - 1), (ordering, number)
+                assert self.get_json(back["next"])["results"] == forwardpage["results"], (ordering, number)
+            assert pages[0]["previous"] is None
+
+    def test_a_cursor_with_an_invalid_id_is_not_found(self) -> None:
+        self.client.force_login(self.user)
+        for position in ("2026-01-01 00:00:00+00:00|x", "x|1", "|", "2026-01-01 00:00:00+00:00|" + "9" * 5000):
+            cursor = base64.b64encode(urllib.parse.urlencode({"p": position}).encode()).decode()
+            response = self.client.get(
+                reverse("task-list"),
+                {"ordering": "timestamp", "cursor": cursor},
+                headers={"accept": "application/json"},
+            )
+            assert response.status_code == 404, (position[:40], response.status_code)
+
+    def test_a_cursor_with_no_id_is_valid(self) -> None:
+        # a cursor of an earlier release has only the timestamp
+        self.client.force_login(self.user)
+        third = Task.objects.order_by("timestamp")[2]
+        cursor = base64.b64encode(urllib.parse.urlencode({"p": str(third.timestamp)}).encode()).decode()
+
+        page = self.get_json(reverse("task-list"), ordering="timestamp", cursor=cursor)
+
+        assert page["pagefirsttaskposition"] == 3
+        assert page["results"][0]["id"] == third.id + 1
 
     def test_second_page_with_timestamp_ordering(self) -> None:
         # ordering is not necessarily by id, and the page position used to be counted with
@@ -3163,7 +3286,7 @@ class TaskListEtagTests(TestCase):
         task = Task.objects.create(user=self.user, ra=1.0, dec=2.0)
         real_etag = views.get_tasklist_etag
 
-        def finish_then_etag(*args: t.Any, **kwargs: t.Any) -> str:
+        def finish_then_etag(*args: t.Any, **kwargs: t.Any) -> str | None:
             Task.objects.filter(id=task.id).update(finishtimestamp=timezone.now())
             return real_etag(*args, **kwargs)
 
@@ -3187,6 +3310,29 @@ class TaskListEtagTests(TestCase):
         assert self.get_list(etag=listetag).status_code == 200
         detail = self.client.get(detailurl, HTTP_ACCEPT="application/json", HTTP_IF_NONE_MATCH=detailetag)
         assert detail.status_code == 200, detail.status_code
+
+    def test_the_delete_of_a_parent_of_another_user_invalidates_the_etag(self) -> None:
+        # the row of an image request of a staff user has a link to the parent, until its owner deletes it
+        parent = Task.objects.create(user=self.other, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        Task.objects.create(user=self.user, ra=1.0, dec=2.0, request_type="IMGZIP", parent_task=parent)
+        first = self.get_list()
+        assert first.json()["results"][0]["parent_task_url"]
+
+        parent.is_archived = True
+        parent.save()
+
+        second = self.get_list(etag=first["ETag"])
+        assert second.status_code == 200, second.status_code
+        assert not second.json()["results"][0]["parent_task_url"]
+
+    def test_the_browsable_api_has_no_etag(self) -> None:
+        # its page also shows the login state and the forms, which the tag does not include
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0)
+        for url in (reverse("task-list"), reverse("task-detail", args=[task.id])):
+            response = self.client.get(url, {"format": "api"}, HTTP_IF_NONE_MATCH="*")
+
+            assert response.status_code == 200, (url, response.status_code)
+            assert "ETag" not in response, url
 
 
 class SiteOriginSettingTests(SimpleTestCase):
@@ -3873,6 +4019,17 @@ class UsageChartTickTests(SimpleTestCase):
 # the header line of a forced photometry result file. Module level because two unrelated test
 # classes build result files from it, and reaching across for another class's attribute made the
 # coupling invisible to a reader of either one.
+def setUpModule() -> None:
+    """Send the log and the status file of the task runner to a temporary directory.
+
+    Each page reads the status file. A task runner in the same checkout writes it, with the ids of
+    its own tasks, and the ids of the test database are the same numbers.
+    """
+    logdir = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
+    unittest.enterModuleContext(mock.patch.object(runnerstatus, "LOG_DIR", logdir))
+    unittest.enterModuleContext(mock.patch.object(runnerstatus, "STATUS_PATH", logdir / "taskrunner_status.json"))
+
+
 RESULTFILE_HEADER = "###MJD m dm uJy duJy F err chi/N RA Dec x y maj min phi apfit mag5sig Sky Obs"
 # one row the plot view keeps: duJy is under its 4000 limit and chi/N under its 100
 RESULTFILE_DATAROW = "59000.0 19.0 0.1 100 10 o 0 1.0 1.0 2.0 0 0 0 0 0 0 20.0 0 x\n"
@@ -5015,6 +5172,88 @@ class AdminBulkDeleteTests(TestCase):
         assert response.status_code == 403, response.status_code
 
 
+class DeleteOfMissingRowTests(TestCase):
+    """The maintenance can delete the row of a finished task after a request read the task."""
+
+    def setUp(self) -> None:
+        self.user = User.objects.create_user(
+            username="late", email="late@example.com", is_staff=True, is_superuser=True
+        )
+        self.client.force_login(self.user)
+        self.real = Task.delete
+
+    def make_task(self) -> Task:
+        return Task.objects.create(user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+
+    def row_goes_first(self, gone: Task) -> t.Any:
+        def delete(task: Task, *args: t.Any, **kwargs: t.Any) -> t.Any:
+            if task.pk == gone.pk:
+                Task.objects.filter(pk=gone.pk).delete()
+            return self.real(task, *args, **kwargs)
+
+        return mock.patch.object(Task, "delete", autospec=True, side_effect=delete)
+
+    def test_the_api_answers_that_the_task_is_gone(self) -> None:
+        task = self.make_task()
+        with self.row_goes_first(task):
+            response = self.client.delete(
+                reverse("task-detail", args=[task.id]), headers={"accept": "application/json"}
+            )
+
+        assert response.status_code == 204, response.status_code
+        assert not Task.objects.filter(pk=task.pk).exists()
+
+    def test_the_admin_action_deletes_the_other_tasks(self) -> None:
+        tasks = [self.make_task() for _ in range(3)]
+        with self.row_goes_first(tasks[1]):
+            response = self.client.post(
+                reverse("admin:forcephot_task_changelist"),
+                {"action": "delete_selected", "_selected_action": [task.id for task in tasks], "post": "yes"},
+            )
+
+        assert response.status_code == 302, response.status_code
+        assert not Task.live().exists()
+
+
+class AdminUserEmailTests(TestCase):
+    """The admin form of a user refuses the address of a different account; the index would raise."""
+
+    def setUp(self) -> None:
+        self.client.force_login(User.objects.create_superuser(username="root", email="root@example.com"))
+        self.user = User.objects.create_user(username="first", email="first@example.com")
+        User.objects.create_user(username="second", email="second@example.com")
+
+    def save(self, email: str) -> t.Any:
+        joined = self.user.date_joined
+        response = self.client.post(
+            reverse("admin:auth_user_change", args=[self.user.pk]),
+            {
+                "username": "first",
+                "email": email,
+                "is_active": "on",
+                "date_joined_0": f"{joined:%Y-%m-%d}",
+                "date_joined_1": f"{joined:%H:%M:%S}",
+            },
+        )
+        self.user.refresh_from_db()
+        return response
+
+    def test_the_address_of_a_different_account_is_refused(self) -> None:
+        for email in ("second@example.com", "Second@Example.com"):
+            response = self.save(email)
+
+            assert response.status_code == 200, response.status_code
+            assert "already exists" in response.content.decode()
+            assert self.user.email == "first@example.com"
+
+    def test_a_free_address_and_no_address_are_accepted(self) -> None:
+        for email in ("first@example.com", "FIRST@example.com", "new@example.com", ""):
+            response = self.save(email)
+
+            assert response.status_code == 302, response.content
+            assert self.user.email == email
+
+
 class AdminAddUsersToGroupTests(TestCase):
     """The changelist of the users has an action that adds the selected users to one group."""
 
@@ -5529,6 +5768,7 @@ class ResultPlotDataTests(TestCase):
             response = self.client.get(reverse("resultplotdatajs", args=[task.id]))
             assert response.status_code == 200
             assert response.content == b""
+            assert "ETag" not in response, "a browser can keep the empty plot"
 
             # the view appends the minified plotting script from STATIC_ROOT, because the test
             # runner turns DEBUG off
@@ -5550,6 +5790,22 @@ class ResultPlotDataTests(TestCase):
                 content[:400]
             )
             assert '"ymin": 100.0, "ymax": 101.0,' in content, content[:400]
+
+    def test_each_filter_of_the_pdf_plot_is_in_the_interactive_plot(self) -> None:
+        task = Task.objects.create(user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
+            resultfile = Path(tmpdir, f"{task.localresultfileprefix()}.txt")
+            resultfile.parent.mkdir(parents=True, exist_ok=True)
+            Path(tmpdir, "js").mkdir()
+            Path(tmpdir, "js", "lightcurveplotly.min.js").write_text("// plot script\n", encoding="utf-8")
+            rows = [self.datarow(index).replace(" o ", f" {band} ") for index, band in enumerate("cowI")]
+            resultfile.write_text("\n".join([RESULTFILE_HEADER, *rows]) + "\n", encoding="utf-8")
+
+            content = self.client.get(reverse("resultplotdatajs", args=[task.id])).content.decode()
+
+        for index, band in enumerate("cowI"):
+            assert f'"label": "{band}"' in content, band
+            assert f"[{59000.0 + index}," in content, band
 
     def test_a_point_fainter_than_the_image_depth_is_sent_as_an_upper_limit(self) -> None:
         """A limit carries the 5 sigma depth and no magnitude error, and keeps its measured flux.
@@ -6861,7 +7117,6 @@ class TaskRunnerEmailTests(TestCase):
     def test_send_failure_does_not_propagate(self) -> None:
         # an exception here used to kill the worker before finishtimestamp was written,
         # so the task was re-dispatched and the remote job re-run forever
-        import smtplib
 
         from atlasserver.taskrunner import main as taskrunner_main
 
@@ -6879,7 +7134,6 @@ class TaskRunnerEmailTests(TestCase):
     def test_a_transient_send_failure_leaves_the_batch_to_the_maintenance(self) -> None:
         # The marker of the batch is set before the send. The maintenance sends only the batches
         # with no marker, and thus the email of a batch with a kept marker never goes.
-        import smtplib
 
         errors: list[Exception] = [
             smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
@@ -6932,7 +7186,6 @@ class TaskRunnerEmailTests(TestCase):
 
     def test_a_permanent_refusal_is_not_sent_again(self) -> None:
         # each new try gets the same refusal, and the maintenance runs each hour
-        import smtplib
 
         for error in (
             smtplib.SMTPRecipientsRefused({"m@example.com": (550, b"No such user")}),
@@ -7552,6 +7805,14 @@ class CallbackUrlValidationTests(TestCase):
 
     def test_plain_http_is_rejected(self) -> None:
         self.assert_rejected("http://example.com/hook")
+
+    def test_a_url_with_other_than_ascii_characters_is_rejected(self) -> None:
+        # http.client writes the request line in ASCII. A host name has an xn-- form for the client.
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, None, None, "", ("93.184.216.34", 443))]):
+            for url in ("https://example.com/h\u00f6\u00f6k", "https://ex\u00e4mple.com/hook"):
+                self.assert_rejected(url)
+            assert validate_callback_url("https://example.com/h%C3%B6k")
+            assert validate_callback_url("https://xn--mller-kva.example/hook")
 
     def test_non_http_schemes_are_rejected(self) -> None:
         for url in ("file:///etc/passwd", "ftp://example.com/x", "gopher://example.com/", "javascript:alert(1)"):
@@ -8442,6 +8703,8 @@ class WebserverStartTests(SimpleTestCase):
 
         with (
             mock.patch.object(atlaswebserver, "get_httpd_pid", return_value=None),
+            # start() changes the mode of the .env file there
+            mock.patch.object(atlaswebserver, "ATLASSERVERPATH", Path(tempfile.mkdtemp())),
             mock.patch.object(atlaswebserver, "APACHEPATH", Path(tempfile.mkdtemp())),
             mock.patch.object(atlaswebserver, "run_command", return_value=1) as runcommand,
             mock.patch.object(atlaswebserver, "clear_page_cache"),
@@ -9946,6 +10209,8 @@ class PdfPlotViewTests(TestCase):
 
         with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=capture):
             self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            # without the record of the timeout, which prevents the second render
+            caches["taskderived"].delete(misc.pdfplot_failed_cachekey(self.task.id))
             self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
         assert len(seen) == 2, seen
@@ -9959,6 +10224,41 @@ class PdfPlotViewTests(TestCase):
 
         assert response.status_code == 503, response.status_code
         assert response["Retry-After"] == "30"
+
+    def test_the_answer_stays_503_until_a_new_render_is_permitted(self) -> None:
+        # a script can read a 404 as final, and a later render can succeed
+        url = reverse("taskpdfplot", args=[self.task.id])
+        for completed in (False, None):
+            with (
+                self.subTest(completed=completed),
+                self.result_file(),
+                mock.patch.object(views, "make_pdf_plot", return_value=completed) as render,
+                self.assertLogs("atlasserver", level="WARNING"),
+            ):
+                first = self.client.get(url)
+                second = self.client.get(url)
+
+                assert (first.status_code, second.status_code) == (503, 503)
+                assert render.call_count == 1, render.call_count
+
+                # a plot that exists goes to the client, also with a record of a failure
+                pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+                pdfpath.write_bytes(b"%PDF-1.4 complete")
+                assert self.client.get(url).status_code in {200, 302}
+                pdfpath.unlink()
+
+                self.task.forget_derived_cache()
+                assert self.client.get(url).status_code == 503
+                assert render.call_count == 2, render.call_count
+            caches["taskderived"].clear()
+
+    def test_a_timed_out_render_is_not_repeated_immediately(self) -> None:
+        # the view needs no credentials, and each render holds a worker until the time limit
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", return_value=False) as render:
+            for _ in range(3):
+                self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+
+        assert render.call_count == 1, render.call_count
 
     def test_only_one_render_runs_at_a_time_for_a_task(self) -> None:
         """The queue page links a PDF for every finished task, so concurrent hits are routine.
@@ -10057,11 +10357,10 @@ class PdfPlotViewTests(TestCase):
             pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
             assert not pdfpath.exists(), "the view published the render of a child that died"
 
-        assert response.status_code == 404, response.status_code
+        assert response.status_code == 503, response.status_code
         cacheset.assert_called_once_with(
-            misc.pdfplot_failed_cachekey(self.task.id), True, timeout=views.PDF_PLOT_DIED_SECONDS
+            misc.pdfplot_failed_cachekey(self.task.id), views.PDF_PLOT_PAUSED, timeout=views.PDF_PLOT_DIED_SECONDS
         )
-        assert views.PDF_PLOT_DIED_SECONDS < views.PDF_PLOT_FAILURE_SECONDS
         assert any("died" in line for line in logs.output), logs.output
 
     def test_a_task_deleted_during_the_render_gets_no_pdf(self) -> None:
@@ -10230,6 +10529,18 @@ class RegistrationVerificationTests(TestCase):
             self.client.post(reverse("resend_verification"), {"email": "newcomer@example.com"})
 
         assert len(django_mail.outbox) == 1, len(django_mail.outbox)
+
+    def test_a_failed_resend_does_not_use_the_permit_of_the_address(self) -> None:
+        self.register()
+        django_mail.outbox.clear()
+
+        with mock.patch.object(views, "send_verification_email", side_effect=OSError("no mail server")):
+            failed = self.client.post(reverse("resend_verification"), {"email": "newcomer@example.com"})
+        second = self.client.post(reverse("resend_verification"), {"email": "newcomer@example.com"})
+
+        assert "on its way" in failed.content.decode()
+        assert "on its way" in second.content.decode()
+        assert len(django_mail.outbox) == 1, "the second request sent no mail"
 
     def test_a_rate_limited_resend_still_looks_the_same(self) -> None:
         self.register()
@@ -11189,6 +11500,21 @@ class ApiTokenPasswordChangeTests(TestCase):
         assert response.status_code == 302, response.content
         self.assert_token_deleted()
 
+    def test_a_disabled_password_deletes_the_token(self) -> None:
+        # an administrator disables the password to stop the use of the account
+        admin_user = User.objects.create_superuser(username="root", email="root@example.com", password=self.oldpassword)
+        self.client.force_login(admin_user)
+
+        response = self.client.post(
+            reverse("admin:auth_user_password_change", args=[self.user.pk]),
+            {"password1": "", "password2": "", "usable_password": "false", "unset-password": "Disable"},
+        )
+
+        assert response.status_code == 302, response.content
+        self.user.refresh_from_db()
+        assert not self.user.has_usable_password()
+        self.assert_token_deleted()
+
     def test_the_admin_password_change_of_the_own_account_deletes_the_token(self) -> None:
         self.user.is_staff = True
         self.user.save()
@@ -11291,6 +11617,53 @@ class ReadThrottleTests(TestCase):
             )
 
         assert response.status_code == 201, response.content
+
+
+class ClientNetworkTests(SimpleTestCase):
+    """One IPv6 customer has a whole /64 network, so a limit applies to the network."""
+
+    @staticmethod
+    def key(address: str) -> str:
+        return throttles.client_key(RequestFactory().get("/", REMOTE_ADDR=address))
+
+    def test_the_addresses_of_one_ipv6_network_have_one_key(self) -> None:
+        assert self.key("2001:db8:1:2::1") == self.key("2001:db8:1:2:ffff::9")
+        assert self.key("2001:db8:1:2::1") != self.key("2001:db8:1:3::1")
+
+    def test_an_ipv4_address_has_its_own_key(self) -> None:
+        assert self.key("192.0.2.1") != self.key("192.0.2.2")
+        assert self.key("192.0.2.1") == self.key("::ffff:192.0.2.1")
+
+    def test_the_rate_of_an_anonymous_request_uses_the_same_rule(self) -> None:
+        def ident(address: str) -> str:
+            return ForcedPhotRateThrottle().get_ident(Request(RequestFactory().get("/", REMOTE_ADDR=address)))
+
+        assert ident("2001:db8:1:2::1") == ident("2001:db8:1:2:ffff::9") == "2001:db8:1:2::/64"
+        assert ident("192.0.2.1") == "192.0.2.1"
+        assert ident("") == ""
+
+
+class LoginLinkTests(TestCase):
+    """The "Log in" link of the navigation bar."""
+
+    def link(self, url: str) -> str:
+        match = re.search(r'href="([^"]*)">Log in</a>', self.client.get(url).content.decode())
+        assert match is not None, url
+        return match[1]
+
+    def test_the_link_on_the_login_page_keeps_the_original_destination(self) -> None:
+        # the URL of the login page as the destination gives the person the login page after a login
+        login = reverse("login")
+        destination = f"{reverse('task-list')}?cursor=a&b=1"
+        query = urllib.parse.urlencode({"next": destination})
+
+        assert self.link(login) == login
+        kept = self.link(f"{login}?{query}")
+        assert urllib.parse.parse_qs(urllib.parse.urlsplit(kept).query) == {"next": [destination]}, kept
+        assert self.link(f"{login}?next=https://evil.example.com/") == login
+
+    def test_the_link_on_a_different_page_goes_back_to_that_page(self) -> None:
+        assert self.link(reverse("faq")) == f"{reverse('login')}?next={reverse('faq')}"
 
 
 class LoginThrottleTests(TestCase):
@@ -12574,7 +12947,7 @@ class SiteNoticeTests(TestCase):
     def test_the_module_is_built(self) -> None:
         # The repository holds the built bundles, and the CI job builds them again to show that
         # they are current. This test finds a source file that has no build.
-        assert (settings.STATIC_ROOT / "js" / "runnerstatus.min.js").is_file()
+        assert (settings.BASE_DIR / "static" / "js" / "runnerstatus.min.js").is_file()
 
     def test_the_note_has_no_control_to_remove_it(self) -> None:
         # The note gives a limit of the measurements, and a reader who put it away would read
@@ -12822,6 +13195,18 @@ class PasswordResetLimitTests(TestCase):
         caches["throttle"].clear()
         django_mail.outbox.clear()
 
+    def test_a_failed_reset_mail_does_not_use_the_permit_of_the_address(self) -> None:
+        User.objects.create_user(username="unlucky", email="unlucky@example.com", password="x")
+        self.addCleanup(caches["throttle"].clear)
+
+        with mock.patch.object(django_mail.EmailMultiAlternatives, "send", side_effect=OSError("no mail server")):
+            failed = self.client.post(reverse("password_reset"), {"email": "unlucky@example.com"})
+        second = self.client.post(reverse("password_reset"), {"email": "unlucky@example.com"})
+
+        assert failed.status_code == second.status_code == 302
+        assert failed["Location"] == second["Location"]
+        assert len(django_mail.outbox) == 1, "the second request sent no mail"
+
     def test_one_mail_per_address_per_interval(self) -> None:
         first = self.client.post(reverse("password_reset"), {"email": "resetme@example.com"})
         second = self.client.post(reverse("password_reset"), {"email": "resetme@example.com"})
@@ -12898,10 +13283,10 @@ class StackRequestFromTheQueuePageTests(TestCase):
         self.user = User.objects.create_user(username="stacklist", email="sl@example.com", password=None)
         self.client.force_login(self.user)
 
-    def submit(self) -> t.Any:
+    def submit(self, **fields: t.Any) -> t.Any:
         return self.client.post(
             reverse("task-list"),
-            data=json.dumps({"request_type": "SSOSTACK", "radeclist": "mpc Makemake"}),
+            data=json.dumps({"request_type": "SSOSTACK", "radeclist": "mpc Makemake", **fields}),
             content_type="application/json",
             HTTP_ACCEPT="application/json",
         )
@@ -12912,6 +13297,15 @@ class StackRequestFromTheQueuePageTests(TestCase):
 
         assert response.status_code == 201, response.content
         assert Task.objects.filter(request_type="SSOSTACK", mpc_name="Makemake").exists()
+
+    def test_only_a_proper_motion_with_a_value_is_refused(self) -> None:
+        # a client can send each field of the form, with null or 0 in the fields that it does not use
+        with override_settings(TEST_USERS=[self.user.pk]):
+            for value in (None, 0, 0.0):
+                response = self.submit(propermotion_ra=value, propermotion_dec=value)
+                assert response.status_code == 201, (value, response.content)
+            for field in ("propermotion_ra", "propermotion_dec"):
+                assert self.submit(**{field: 1.5}).status_code == 400, field
 
     def test_an_ordinary_account_still_cannot(self) -> None:
         response = self.submit()
@@ -13365,6 +13759,170 @@ class StatsFragmentQueryStringTests(TestCase):
 
             assert response.status_code == 302, (name, response.status_code)
             assert response["Location"] == reverse(name), name
+
+    def test_only_get_and_head_are_permitted(self) -> None:
+        # the page cache stores no answer to a different method, so each one is a full rebuild
+        for name in ("statsshortterm", "statslongterm", "statscoordchart", "statsusagechart"):
+            for method in ("OPTIONS", "POST", "PROPFIND"):
+                assert self.client.generic(method, reverse(name)).status_code == 405, (name, method)
+
+
+@override_settings(DEBUG=False, ADMINS=[("Admin", "admin@example.com")], SERVER_EMAIL="server@example.com")
+class ErrorMailTests(TestCase):
+    """The mail that reports a server error to the administrators."""
+
+    password = "Invented-Zebra-4711"  # noqa: S105
+
+    def setUp(self) -> None:
+        for alias in ("default", "throttle"):
+            caches[alias].clear()
+            self.addCleanup(caches[alias].clear)
+        User.objects.create_user(username="reporter", email="reporter@example.com", password=self.password)
+        self.client.raise_request_exception = False
+
+    def assert_no_password(self, response: t.Any, *secrets: str) -> None:
+        assert response.status_code == 500, response.status_code
+        assert django_mail.outbox, "no error mail"
+        for message in django_mail.outbox:
+            assert isinstance(message, django_mail.EmailMultiAlternatives)
+            # the HTML part shows the local variables of each frame
+            assert not message.alternatives
+            for text in (message.subject, message.body):
+                for secret in (self.password, *secrets):
+                    assert secret not in text, [line for line in text.splitlines() if secret in line][:3]
+
+    @staticmethod
+    def broken_database(start: str = "", table: str = "auth_user") -> t.Any:
+        """Return a context in which each statement on the table that starts with this text fails."""
+
+        def refuse(execute: t.Any, sql: str, params: t.Any, many: bool, context: t.Any) -> t.Any:
+            if table in sql and sql.startswith(start):
+                msg = "the server went away"
+                raise OperationalError(2013, msg)
+            return execute(sql, params, many, context)
+
+        return connection.execute_wrapper(refuse)
+
+    def test_the_registration_page_hides_the_password(self) -> None:
+        fields = {"username": "newcomer", "email": "n@example.com"}
+        with self.broken_database():
+            response = self.client.post(
+                reverse("register"), {**fields, "password1": self.password, "password2": self.password}
+            )
+
+        self.assert_no_password(response)
+
+    def test_the_token_endpoint_hides_the_password(self) -> None:
+        fields = {"username": "reporter", "password": self.password}
+        for contenttype in (MULTIPART_CONTENT, "application/json"):
+            django_mail.outbox.clear()
+            with self.broken_database():
+                response = self.client.post(reverse("api-token-auth"), fields, content_type=contenttype)
+
+            self.assert_no_password(response)
+
+    def test_a_basic_header_hides_the_password(self) -> None:
+        credentials = base64.b64encode(f"reporter:{self.password}".encode()).decode()
+        with self.broken_database():
+            response = self.client.get(
+                reverse("task-list"), headers={"authorization": f"Basic {credentials}", "accept": "application/json"}
+            )
+
+        self.assert_no_password(response, credentials)
+
+    def test_a_failed_write_of_a_new_hash_hides_the_password(self) -> None:
+        # a login writes a new hash if the parameters of the old hash are not the present ones
+        weak = PBKDF2PasswordHasher().encode(self.password, "abcdefgh", iterations=1)
+        User.objects.update(password=weak)
+        with (
+            override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.PBKDF2PasswordHasher"]),
+            self.broken_database("UPDATE"),
+        ):
+            response = self.client.post(reverse("login"), {"username": "reporter", "password": self.password})
+
+        self.assert_no_password(response, weak)
+
+    def test_a_token_header_hides_the_token(self) -> None:
+        key = "0123456789abcdef0123456789abcdef01234567"
+        with self.broken_database(table="authtoken_token"):
+            response = self.client.get(
+                reverse("task-list"), headers={"authorization": f"Token {key}", "accept": "application/json"}
+            )
+
+        self.assert_no_password(response, key)
+
+    def test_an_error_before_the_view_hides_the_password_and_the_session(self) -> None:
+        # the admin site reads the session before a decorator of its view runs
+        user = User.objects.get(username="reporter")
+        User.objects.update(is_staff=True, is_superuser=True)
+        for path in (reverse("email_change"), reverse("admin:password_change"), reverse("admin:login")):
+            with self.subTest(path=path):
+                django_mail.outbox.clear()
+                self.client.force_login(user)
+                sessionkey = self.client.cookies[settings.SESSION_COOKIE_NAME].value
+                names = ("password", "old_password", "new_password1", "new_password2")
+                with self.broken_database(table="django_session"):
+                    response = self.client.post(path, dict.fromkeys(names, self.password))
+
+                self.assert_no_password(response, sessionkey)
+
+    def test_text_that_utf8_cannot_encode_gives_one_error_mail(self) -> None:
+        body = (
+            '--B\r\nContent-Disposition: form-data; name="username"\r\n\r\n\\ud800\r\n'
+            f'--B\r\nContent-Disposition: form-data; name="password"\r\n\r\n{self.password}\r\n--B--\r\n'
+        )
+        response = self.client.generic(
+            "POST",
+            # the report shows the values with repr, but the names as they are
+            reverse("login") + "?\\ud800=1",
+            body.encode(),
+            content_type="multipart/form-data; boundary=B; charset=raw_unicode_escape",
+        )
+
+        self.assert_no_password(response)
+        assert len(django_mail.outbox) == 1, len(django_mail.outbox)
+        assert "\\ud800 = '1'" in django_mail.outbox[0].body
+        django_mail.outbox[0].message().as_bytes()
+
+    def test_a_deliberate_503_sends_no_mail(self) -> None:
+        user = User.objects.get(username="reporter")
+        task = Task.objects.create(user=user, ra=1.0, dec=2.0, finishtimestamp=timezone.now())
+        resultfile = Path(settings.STATIC_ROOT, f"{task.localresultfileprefix()}.txt")
+        resultfile.parent.mkdir(parents=True, exist_ok=True)
+        resultfile.touch()
+        self.addCleanup(resultfile.unlink)
+        # no assertLogs here: it takes the handlers away, and the mail handler with them
+        with locks.try_lock(f"pdfplot-lock-{task.id}"):
+            response = self.client.get(reverse("taskpdfplot", args=[task.id]))
+
+        assert response.status_code == 503, response.status_code
+        assert not django_mail.outbox
+
+    def test_an_invalid_request_type_gives_a_validation_error(self) -> None:
+        self.client.force_login(User.objects.get(username="reporter"))
+        response = self.client.post(
+            reverse("task-list"),
+            '{"ra": 1, "dec": 2, "request_type": "\\ud800"}',
+            content_type="application/json",
+            headers={"accept": "application/json"},
+        )
+
+        assert response.status_code == 400, response.status_code
+        assert "request_type must be one of FP" in response.content.decode(), response.content
+        assert not django_mail.outbox
+
+    def test_an_error_of_the_report_stays_in_the_handler(self) -> None:
+        # each middleware layer reports an error of the handler as a new server error
+        with (
+            self.broken_database(),
+            mock.patch("django.utils.log.AdminEmailHandler.emit", side_effect=UnicodeError("bad text")) as emit,
+            mock.patch.object(ErrorMailHandler, "handleError") as handled,
+        ):
+            response = self.client.post(reverse("login"), {"username": "reporter", "password": self.password})
+
+        assert response.status_code == 500, response.status_code
+        assert emit.call_count == 1, emit.call_count
+        assert handled.call_count == 1, handled.call_count
 
 
 class SuspiciousRequestMailTests(TestCase):

@@ -15,6 +15,8 @@ from django.contrib.auth.forms import AuthenticationForm
 from django.contrib.auth.views import LoginView
 from django.contrib.auth.views import PasswordChangeView
 from django.core.exceptions import NON_FIELD_ERRORS
+from django.utils.decorators import method_decorator
+from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.debug import sensitive_variables
 from rest_framework import serializers
 from rest_framework.authtoken.views import ObtainAuthToken
@@ -110,6 +112,8 @@ class ThrottledPasswordChangeView(PasswordChangeView):
         return throttled_form_invalid(self, form, "old_password")
 
 
+# The error mails show the fields of the request. The decorator hides the password in them.
+@method_decorator(sensitive_post_parameters("password"), name="dispatch")
 class ObtainAuthTokenThrottled(ObtainAuthToken):
     """DRF's token endpoint, with the rate limit its base class removes and the failed-login budget.
 
@@ -125,8 +129,9 @@ class ObtainAuthTokenThrottled(ObtainAuthToken):
     throttle_classes = [ForcedPhotRateThrottle]
     throttle_scope = "forcephotlogin"
 
+    # no names, for the reason in ThrottledBasicAuthentication.authenticate
     @override
-    @sensitive_variables("body")
+    @sensitive_variables()
     def post(self, request: Request, *args: t.Any, **kwargs: t.Any) -> Response:
         if login_failures_exceeded(request):
             raise Throttled(wait=LOGIN_FAILURE_WINDOW_SECONDS, detail=LOGIN_LIMIT_MESSAGE)

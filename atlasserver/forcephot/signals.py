@@ -74,7 +74,9 @@ def delete_token_on_password_change(sender: t.Any, instance: t.Any, created: boo
 
     set_password() keeps the new raw password in _password, and AbstractBaseUser.save() clears it
     after this signal. Each path that sets a password calls set_password() and then save(): the
-    password change page, the password reset page, the two admin forms and the shell.
+    password change page, the password reset page, the two admin forms and the shell. An
+    administrator can also disable the password, and set_unusable_password() does not set
+    _password; see admin.PasswordChangeForm for that case.
 
     A login can also write a new hash, when the hasher or its parameters change. The setter of
     check_password() clears _password before it saves, so that write keeps the token. Otherwise a
