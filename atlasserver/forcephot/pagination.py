@@ -4,7 +4,6 @@ from typing import override
 
 from django.core.exceptions import ValidationError
 from django.db.models import Field
-from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 from rest_framework.pagination import _reverse_ordering
@@ -17,10 +16,6 @@ if t.TYPE_CHECKING:
     from rest_framework.request import Request
 
     from atlasserver.forcephot.models import Task
-
-
-# between the ordering value and the id in the position of a cursor; no timestamp contains it
-POSITION_SEPARATOR: t.Final = "|"
 
 
 class TaskPagination(CursorPagination):
@@ -84,9 +79,19 @@ class TaskPagination(CursorPagination):
 
         self.previous_is_top = False
 
+        order = self.ordering[0]
+        is_reversed = order.startswith("-")
+        order_attr = order.lstrip("-")
+
         # If we have a cursor with a fixed position then filter by that.
         if current_position is not None:
-            queryset = self._filter_by_position(queryset, current_position, before=reverse)
+            # Test for: (cursor reversed) XOR (queryset reversed)
+            if reverse != is_reversed:
+                kwargs = {f"{order_attr}__lt": current_position}
+            else:
+                kwargs = {f"{order_attr}__gt": current_position}
+
+            queryset = self._filter_by_position(queryset, kwargs)
 
         # If we have an offset cursor then offset the entire page by that amount.
         # We also always fetch an extra item in order to determine if there is a
@@ -94,17 +99,25 @@ class TaskPagination(CursorPagination):
         results = list(queryset[offset : offset + self.page_size + 1])
         self.page = list(results[: self.page_size])
 
-        # Count the tasks displayed before this page. The offset is zero for most cursors with a
-        # position. It is not zero for a page from the end, for the next link of that page, and for a
-        # cursor of an earlier release. A forward cursor skips offset rows after the boundary. A
-        # reverse cursor skips offset rows back from the boundary.
+        # Count the tasks displayed before this page. The comparison follows the ordering in use
+        # (which is not necessarily by id, see the view's ordering_fields), and current_position
+        # is passed through as the string that decode_cursor produced. The cursor offset is how
+        # DRF pages through rows that share an ordering value (every task from one radeclist
+        # submission has the same timestamp): a forward cursor skips offset rows after the
+        # boundary, a reverse cursor skips offset rows back from the boundary.
+        if is_reversed:  # e.g. "-id": later values are shown first
+            strictlybefore = {f"{order_attr}__gt": current_position}
+            beforeorat = {f"{order_attr}__gte": current_position}
+        else:
+            strictlybefore = {f"{order_attr}__lt": current_position}
+            beforeorat = {f"{order_attr}__lte": current_position}
 
         # the extra count below is only needed once a cursor carries a position; the common case
         # (the first page, which is what the queue page polls) needs no second count at all
         if reverse:
             # rows before the boundary, minus those skipped by the offset and the page itself
             totalbefore = (
-                self._filter_by_position(queryset_full, current_position, before=True).count()
+                self._filter_by_position(queryset_full, strictlybefore).count()
                 if current_position is not None
                 else (self.querysetcount or 0)  # a positionless reverse cursor pages from the end
             )
@@ -112,13 +125,12 @@ class TaskPagination(CursorPagination):
         else:
             prev_records = offset
             if current_position is not None:
-                prev_records += self._filter_by_position(
-                    queryset_full, current_position, before=True, inclusive=True
-                ).count()
+                prev_records += self._filter_by_position(queryset_full, beforeorat).count()
 
         self.pagefirsttaskposition = prev_records
-        # any cursor near the top gets the cursor-less link, so that the first page is always a full
-        # page that starts at the first task
+        # any cursor (including the offset-only kind that paging through tied values produces)
+        # near the top gets the cursor-less link: a reverse cursor rebuilt by DRF would filter
+        # out rows tied with the boundary and could return an empty page
         if self.cursor is not None and prev_records <= self.page_size:
             self.previous_is_top = True
 
@@ -160,51 +172,8 @@ class TaskPagination(CursorPagination):
 
         return self.page
 
-    @override
-    def _get_position_from_instance(self, instance: t.Any, ordering: t.Any) -> str:
-        """Return the position of a task in the ordering: the ordering value, and then the id.
-
-        The tasks of one submission have the same timestamp. A position with only the timestamp does
-        not say which of them is the boundary, and the previous page then leaves some of them out.
-        """
-        position = super()._get_position_from_instance(instance, ordering)
-        if ordering[0].lstrip("-") == "id":
-            return position
-        return f"{position}{POSITION_SEPARATOR}{instance.pk}"
-
-    def _filter_by_position(
-        self, queryset: QuerySet[Task], position: str, *, before: bool, inclusive: bool = False
-    ) -> QuerySet[Task]:
-        """Return the tasks displayed before, or after, the position of a cursor.
-
-        With `inclusive`, the task at the position is also in the result. A position with no id is
-        from a cursor of an earlier release. It compares only the ordering value.
-        """
-        value, separator, taskid = position.rpartition(POSITION_SEPARATOR)
-        if not separator:
-            value, taskid = position, ""
-
-        def comparison(ordering: str) -> str:
-            # a descending order shows the larger values first
-            return "gt" if before == ordering.startswith("-") else "lt"
-
-        first = self.ordering[0]
-        attr = first.lstrip("-")
-        compare = comparison(first)
-        boundary = self._cursor_value(queryset, attr, value)
-
-        if not taskid:
-            return queryset.filter(**{f"{attr}__{compare}{'e' if inclusive else ''}": boundary})
-
-        idorder = next(order for order in self.ordering if order.lstrip("-") == "id")
-        idlookup = f"id__{comparison(idorder)}{'e' if inclusive else ''}"
-        # the first condition is redundant, but the database can use an index for it
-        return queryset.filter(**{f"{attr}__{compare}e": boundary}).filter(
-            Q(**{f"{attr}__{compare}": boundary}) | Q(**{idlookup: self._cursor_value(queryset, "id", taskid)})
-        )
-
-    def _cursor_value(self, queryset: QuerySet[Task], attr: str, value: str) -> t.Any:
-        """Convert a part of the cursor's position, or answer an invalid cursor with the 404 DRF gives one.
+    def _filter_by_position(self, queryset: QuerySet[Task], kwargs: dict[str, t.Any]) -> QuerySet[Task]:
+        """Filter on the cursor's position, or answer an invalid cursor with the 404 DRF gives one.
 
         The position is the client's string. decode_cursor checks the offset and the direction and
         not the position, and an id or timestamp column refuses a value it cannot convert with a
@@ -215,17 +184,20 @@ class TaskPagination(CursorPagination):
         the filter in UTC. The query also converts it to UTC, and a date near year 1 or year 9999 can
         then go outside the range of a datetime with an OverflowError.
         """
-        field = queryset.model._meta.get_field(attr)  # noqa: SLF001
-        # the ordering fields of the view are columns of the task table, not relations
-        assert isinstance(field, Field)
+        converted: dict[str, t.Any] = {}
         try:
-            converted = field.to_python(value)
-            if isinstance(converted, dt.datetime) and timezone.is_aware(converted):
-                converted = converted.astimezone(dt.UTC)
+            for lookup, value in kwargs.items():
+                field = queryset.model._meta.get_field(lookup.split("__", 1)[0])  # noqa: SLF001
+                # the ordering fields of the view are columns of the task table, not relations
+                assert isinstance(field, Field)
+                position = field.to_python(value)
+                if isinstance(position, dt.datetime) and timezone.is_aware(position):
+                    position = position.astimezone(dt.UTC)
+                converted[lookup] = position
         except (ValueError, ValidationError, OverflowError) as ex:
             raise NotFound(self.invalid_cursor_message) from ex
 
-        return converted
+        return queryset.filter(**converted)
 
     @override
     def get_paginated_response_schema(self, schema: dict[str, t.Any]) -> dict[str, t.Any]:

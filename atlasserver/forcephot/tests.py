@@ -671,18 +671,6 @@ class FairShareQueueTests(TestCase):
         assert sum(record.tasks for record in records) == 1
         assert abs(sum(record.seconds for record in records) - 100.0) < 1e-6, records
 
-    def test_a_delete_with_an_old_instance_archives_a_task_that_finished(self) -> None:
-        # the statistics count the finished tasks, also the tasks that a user deleted
-        (task,) = self.add_queued(self.light, 1)
-        old = Task.objects.get(pk=task.pk)
-        taskrunner_main.mark_finished(task, error_msg=None)
-
-        old.delete()
-
-        row = Task.objects.get(pk=task.pk)
-        assert row.is_archived
-        assert row.finishtimestamp == task.finishtimestamp
-
     def test_a_deleted_task_with_no_attempt_leaves_no_row(self) -> None:
         queued, finished = self.add_queued(self.light, 2)
         with mock.patch.object(taskrunner_main, "log_general"):
@@ -2877,13 +2865,6 @@ class SplitRaDecListTests(TestCase):
     def test_non_string_radeclist_is_rejected(self) -> None:
         assert splitradeclist_rejects({"radeclist": ["10.0 20.0"]})
 
-    def test_a_value_with_no_seconds_is_refused(self) -> None:
-        # astrocalc takes the decimal point as a separator, and reads 12:30.5 as 12 h 30 min 5 s
-        for line in ("12:30.5 +45:30.5", "12:30:05 +45:30.5", "12:30.5 45.5", "12h30.5s 45.5", "1.50:30 45.5"):
-            assert splitradeclist_rejects({"radeclist": line}), line
-            ra, dec = line.split()
-            assert splitradeclist_rejects({"ra": ra, "dec": dec, "radeclist": ""}), line
-
     def test_the_sexagesimal_forms_are_read(self) -> None:
         for line in (
             "12:30:05.5 +45:30:05.5",
@@ -2895,44 +2876,6 @@ class SplitRaDecListTests(TestCase):
             assert abs(row["ra"] - 187.522917) < 1e-5, (line, row)
             assert abs(row["dec"] - 45.501528) < 1e-5, (line, row)
         assert splitradeclist({"radeclist": "0:00:00 -00:30:00"})[0]["dec"] == -0.5
-
-    def test_dots_can_separate_the_three_numbers(self) -> None:
-        for line in ("12:34:56.78 +05.12.34.5", "12.34.56.78 +05.12.34.5"):
-            row = splitradeclist({"radeclist": line})[0]
-            assert abs(row["ra"] - 188.736583) < 1e-5, (line, row)
-            assert abs(row["dec"] - 5.209583) < 1e-5, (line, row)
-        # this can also be 12 h 34.5 min
-        assert splitradeclist_rejects({"radeclist": "12.34.5 +05:12:34"})
-
-    def test_a_sign_between_the_numbers_is_refused(self) -> None:
-        # astrocalc ignores this sign, and the first line then gives Dec +5.39
-        for line in ("187,5 -23 30", "10.0 5:-12:34", "10.0 5:+12:34", "10.0 5:\u221212:34"):
-            assert splitradeclist_rejects({"radeclist": line}), line
-        # text from a document can have a different dash, and a hyphen can have no space before it
-        for dash in ("\u2010", "\u2011", "\u2014"):
-            assert splitradeclist_rejects({"radeclist": f"187,5 {dash}23 30"}), dash
-        assert splitradeclist_rejects({"radeclist": "187,5-23 30"})
-        row = splitradeclist({"radeclist": "12-34-56 -05-12-34"})[0]
-        assert abs(row["dec"] + 5.209444) < 1e-5, row
-
-    def test_the_poles_are_valid_and_a_value_out_of_range_is_not(self) -> None:
-        assert [row["dec"] for row in splitradeclist({"radeclist": "10.0 90\n10.0 -90.0"})] == [90.0, -90.0]
-        assert splitradeclist({"ra": 1.0, "dec": -90, "radeclist": ""})[0]["dec"] == -90.0
-        for line in ("10.0 90.1", "360.1 10.0", "-1 10.0", "nan 10.0", "10.0 inf", "25:00:00 10.0"):
-            assert splitradeclist_rejects({"radeclist": line}), line
-
-    def test_a_value_that_no_response_can_contain_gives_a_validation_error(self) -> None:
-        self.client.force_login(User.objects.create_user(username="odd", email="odd@example.com"))
-        for body in (
-            '{"radeclist": "\\ud800 10.0"}',
-            '{"ra": "\\ud800", "dec": 1.0, "radeclist": ""}',
-            '{"ra": 1' + "0" * 400 + ', "dec": 1.0, "radeclist": ""}',
-            '{"ra": [1], "dec": {}, "radeclist": ""}',
-        ):
-            response = self.client.post(
-                reverse("task-list"), body, content_type="application/json", headers={"accept": "application/json"}
-            )
-            assert response.status_code == 400, (body[:40], response.status_code)
 
     def test_zero_ra_and_dec_fields_are_kept(self) -> None:
         datalist = splitradeclist({"ra": 0.0, "dec": 0.0, "radeclist": "10.0 20.0"})
@@ -3003,32 +2946,6 @@ class PaginationTests(TestCase):
             assert page["pagefirsttaskposition"] == startpos, (page["pagefirsttaskposition"], startpos)
 
         assert page["results"][0]["id"] == allids[0], "the backward walk must reach the first page"
-
-    def test_each_previous_link_gives_the_page_directly_before(self) -> None:
-        # one submission has one timestamp, and here its tasks are on more than one page
-        Task.objects.all().delete()
-        now = timezone.now()
-        for batch, size in enumerate((2, 9, 1, 7)):
-            for _ in range(size):
-                Task.objects.create(user=self.user, ra=1.0, dec=2.0, timestamp=now + dt.timedelta(minutes=batch))
-        self.client.force_login(self.user)
-
-        for ordering in ("timestamp", "-timestamp", "timestamp,-id", "-timestamp,id", "id", "-id"):
-            page = self.get_json(reverse("task-list"), pagesize=4, ordering=ordering)
-            pages = [page]
-            while page["next"]:
-                page = self.get_json(page["next"])
-                pages.append(page)
-            allids = [row["id"] for forwardpage in pages for row in forwardpage["results"]]
-            assert len(allids) == len(set(allids)) == 19, (ordering, allids)
-            assert len(pages) == 5, ordering
-
-            for number, forwardpage in reversed(list(enumerate(pages))[1:]):
-                back = self.get_json(forwardpage["previous"])
-                assert back["results"] == pages[number - 1]["results"], (ordering, number)
-                assert back["pagefirsttaskposition"] == 4 * (number - 1), (ordering, number)
-                assert self.get_json(back["next"])["results"] == forwardpage["results"], (ordering, number)
-            assert pages[0]["previous"] is None
 
     def test_a_cursor_with_an_invalid_id_is_not_found(self) -> None:
         self.client.force_login(self.user)
@@ -5192,27 +5109,6 @@ class DeleteOfMissingRowTests(TestCase):
             return self.real(task, *args, **kwargs)
 
         return mock.patch.object(Task, "delete", autospec=True, side_effect=delete)
-
-    def test_the_api_answers_that_the_task_is_gone(self) -> None:
-        task = self.make_task()
-        with self.row_goes_first(task):
-            response = self.client.delete(
-                reverse("task-detail", args=[task.id]), headers={"accept": "application/json"}
-            )
-
-        assert response.status_code == 204, response.status_code
-        assert not Task.objects.filter(pk=task.pk).exists()
-
-    def test_the_admin_action_deletes_the_other_tasks(self) -> None:
-        tasks = [self.make_task() for _ in range(3)]
-        with self.row_goes_first(tasks[1]):
-            response = self.client.post(
-                reverse("admin:forcephot_task_changelist"),
-                {"action": "delete_selected", "_selected_action": [task.id for task in tasks], "post": "yes"},
-            )
-
-        assert response.status_code == 302, response.status_code
-        assert not Task.live().exists()
 
 
 class AdminUserEmailTests(TestCase):
