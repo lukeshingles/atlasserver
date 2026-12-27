@@ -156,12 +156,14 @@ REMOTE_COMMAND_FAILED_CODES: range = range(REMOTE_TIME_LIMIT_CODE, 193)
 REMOTE_FAILED_MARKER: t.Final = "atlasserver-command-failed"
 REMOTE_TIME_LIMIT_MARKER: t.Final = "atlasserver-time-limit"
 
-# An awk program that keeps the header and the lines that start with an MJD. The other lines are
-# diagnostic text. They go to stderr, and thus to the log of the slot. A file with no such line keeps
-# its text, because the text then says why there is no photometry. has_photometry has the same rule.
+# An awk program that keeps the header and the lines that have photometry: a line that starts with
+# five digits (an MJD), or a line with four or more numbers. The other lines are diagnostic text.
+# They go to stderr, and thus to the log of the slot. A file with no such line keeps its text,
+# because the text then says why there is no photometry. has_photometry has the same rule.
 KEEP_PHOTOMETRY_AWK: t.Final = (
     r"/MJD/ && /uJy/ {print; next} "
-    r"/^[ \t]*[0-9][0-9][0-9][0-9][0-9][.]/ {print; rows++; next} "
+    r"{numbers = 0; for (i = 1; i <= NF; i++) numbers += ($i ~ /^[-+]?[0-9]+[.]?[0-9]*([eE][-+]?[0-9]+)?$/)} "
+    r"numbers >= 4 || /^[ \t]*[0-9][0-9][0-9][0-9][0-9]/ {print; rows++; next} "
     r"{text[count++] = $0} "
     r'END {for (i = 0; i < count; i++) if (rows) print text[i] | "cat 1>&2"; else print text[i]}'
 )
@@ -856,8 +858,13 @@ def is_number(text: str) -> bool:
 
 
 def has_photometry(line: str) -> bool:
-    """Return whether a line that is not a photometry row starts with an MJD, e.g. a row that is cut."""
-    return re.match(r"\s*[0-9]{5}\.", line) is not None
+    """Return whether a line that is not a photometry row has photometry, e.g. a row that is cut.
+
+    Such a line starts with five digits (an MJD), or it has four or more numbers. An example of the
+    second form is a row with text in the place of its MJD.
+    """
+    numbers = sum(re.fullmatch(r"[-+]?[0-9]+[.]?[0-9]*([eE][-+]?[0-9]+)?", field) is not None for field in line.split())
+    return numbers >= 4 or re.match(r"\s*[0-9]{5}", line) is not None
 
 
 def is_photometry_row(line: str, columns: t.Sequence[str]) -> bool:

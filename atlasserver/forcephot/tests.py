@@ -6333,8 +6333,12 @@ class RemoteStopTests(TestCase):
         later = row.replace("59000.0", "59001.0", 1)
         parse = "Could not parse the result file"
         for extra, problem in (
-            # a line that starts with an MJD and is not a row must give the error
+            # a line that has photometry and is not a row must give the error
             (f"{later} 7", parse),
+            (f"WARNING: x {later}", parse),
+            (f"WARNING: no image{later}", parse),
+            (later.replace("59001.0", "x", 1), parse),
+            ("59001 18.2", parse),
             ("59001.5WARNING: no header in image", parse),
             ("59001.5 18.2", parse),
             # diagnostic text does not, also if it starts with a number, a time stamp or #
@@ -6351,6 +6355,14 @@ class RemoteStopTests(TestCase):
                     # the image script reads the remote file, so the header is its first line
                     assert lines == [header, row], lines
                     assert extra in stderr, stderr
+
+    def test_a_row_with_a_date_that_has_no_decimal_point_stays(self) -> None:
+        row = RESULTFILE_DATAROW.strip()
+        whole = row.replace("59000.0", "59001", 1)
+        found, lines, _stderr = self.result_of_output(["plain text", RESULTFILE_HEADER, row, whole])
+
+        assert found is None, found
+        assert lines == [RESULTFILE_HEADER, row, whole], lines
 
     def test_failure_text_with_no_header_stays_complete(self) -> None:
         # one line with a number at its start is not photometry, and the text is not "no data"
