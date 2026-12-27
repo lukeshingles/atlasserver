@@ -8,9 +8,6 @@ pidfile=/tmp/atlasforced/taskrunner.pid
 # without this, the pid file write below fails and the single-instance guard stops working
 mkdir -p "$(dirname "$pidfile")"
 
-# in a new checkout, this log starts before the task runner makes its directory
-mkdir -p "$(dirname "$logfile")"
-
 if [ -f "$pidfile" ]; then
   echo "ERROR: pid file $pidfile already exists. Exiting to prevent multiple instances of the task runner process." | tee -a "$logfile"
   exit 1
@@ -19,15 +16,9 @@ fi
 echo $$ > "$pidfile"
 
 clean_up() {
-  # the exit code of the last command, for example of the task runner
-  exitcode=$?
-  # one run for a signal, and not a second run for the exit below
-  trap - EXIT
-  echo "$(date "+%F %H:%M:%S")" "Supervisor: The supervisor ends. The last exit code was $exitcode" | tee -a "$logfile"
-  # a new supervisor can have its own pid in the file now
-  if [ "$(cat "$pidfile" 2>/dev/null)" = "$$" ]; then
-    rm -f "$pidfile"
-  fi
+  sig=$?
+  echo "$(date "+%F %H:%M:%S")" "Supervisor: Caught signal $sig $(kill -l $sig)" | tee -a "$logfile"
+  rm -f "$pidfile"
   exit
 }
 

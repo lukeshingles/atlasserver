@@ -14,10 +14,8 @@ if t.TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
 # How long a forked PDF render may run before it is killed. Generous: a large result file
-# legitimately takes a while, and the point is to bound a hang, not to police slow plots. With the
-# grace below, the total must stay under 60 seconds. mod_wsgi-express stops a worker process that
-# has a request of that age, and the view then records nothing about the render.
-PDF_PLOT_TIMEOUT_SECONDS: t.Final = 45.0
+# legitimately takes a while, and the point is to bound a hang, not to police slow plots.
+PDF_PLOT_TIMEOUT_SECONDS: t.Final = 120.0
 
 # grace between SIGTERM and SIGKILL for that process
 TERMINATE_GRACE_SECONDS: t.Final = 5.0
