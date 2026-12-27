@@ -1,7 +1,7 @@
 {
   "type": "module",
   "dependencies": {
-    "@babel/cli": "8.1.5",
+    "@babel/cli": "8.1.8",
     "@babel/preset-react": "^8.1.5",
     "react": "19.3.1",
     "react-dom": "19.3.1"
@@ -17,6 +17,6 @@
   "devDependencies": {
     "@testing-library/dom": "10.4.2",
     "esbuild": "0.28.2",
-    "jsdom": "31.1.0"
+    "jsdom": "31.3.0"
   }
 }
