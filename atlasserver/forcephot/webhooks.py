@@ -43,7 +43,7 @@ CALLBACK_TOTAL_TIMEOUT_SECONDS = 30
 MAX_CALLBACK_URL_LENGTH = 500
 
 # socket.getaddrinfo takes no timeout, so it blocks for as long as the resolver does. The name is
-# the caller's, and production serves the whole site with four single-threaded workers, so one
+# the caller's, and production serves the whole site with two single-threaded workers, so one
 # name whose server stalls could take a worker out of service for minutes.
 CALLBACK_RESOLVE_TIMEOUT_SECONDS = 5.0
 

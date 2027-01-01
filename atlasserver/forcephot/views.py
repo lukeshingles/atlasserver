@@ -172,10 +172,11 @@ PASSWORD_RESET_WINDOW_LIMIT: t.Final = 5
 PASSWORD_RESET_INTERVAL_SECONDS: t.Final = 60
 
 # PDF plot renders the whole site may have in flight at once. A render holds its request thread
-# for up to PDF_PLOT_TIMEOUT_SECONDS, the view needs no credentials, and production has four
+# for up to PDF_PLOT_TIMEOUT_SECONDS, the view needs no credentials, and production has two
 # single-threaded workers: without a total, a few tasks with no .pdf yet could take every worker.
-# Named slots, each one lock (see forcephot.locks), rather than a counter.
-PDF_PLOT_RENDER_SLOTS: t.Final = 2
+# Keep this number below the number of workers (ATLASSERVER_NPROCESSES), so that one worker stays
+# free for the other pages. Named slots, each one lock (see forcephot.locks), rather than a counter.
+PDF_PLOT_RENDER_SLOTS: t.Final = 1
 
 # How long a render that made no PDF stops a new render of the same task. The view needs no
 # credentials, so without this time each request for such a task starts a new render. Limited and

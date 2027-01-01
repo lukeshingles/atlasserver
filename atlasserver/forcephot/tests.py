@@ -7594,7 +7594,7 @@ class CallbackUrlResolutionTests(TestCase):
     per row and then once more per row: a radeclist copies callback_url into every row,
     splitradeclist validates each row, and views.create validates the whole list again. Answered
     once per request, that is one lookup for a 100-line request rather than 200, on a site with
-    four single-threaded workers.
+    two single-threaded workers.
     """
 
     def setUp(self) -> None:
@@ -11722,7 +11722,7 @@ class LoginThrottleTests(TestCase):
 
 
 class PdfPlotRenderSlotTests(TestCase):
-    """A render holds a request thread for up to two minutes, and the site has four of them.
+    """A render holds a request thread for up to two minutes, and the site has two of them.
 
     The per-task lock stops a herd on one task and says nothing about requests for other tasks, so
     nothing bounded the total. taskpdfplot needs no credentials and is not a DRF view, so no
