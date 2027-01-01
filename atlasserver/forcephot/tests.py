@@ -5,6 +5,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib
+import inspect
 import io
 import ipaddress
 import itertools
@@ -10109,6 +10110,64 @@ class ProcessTimeoutTests(TestCase):
         # data file. Neither of them is a result of the data file.
         assert misc.run_process_with_timeout(Process(target=os._exit, args=(1,)), timeout=30.0) is None
 
+    def test_a_process_that_cannot_start_reports_a_process_that_died(self) -> None:
+        # an exception here gives a 500 and an error mail for each anonymous request
+        proc = mock.Mock(start=mock.Mock(side_effect=BlockingIOError("no process for the child")))
+
+        with self.assertLogs("atlasserver", level="ERROR") as logs:
+            assert misc.run_process_with_timeout(proc, timeout=30.0) is None
+
+        assert any("did not start" in line for line in logs.output), logs.output
+
+    def test_the_time_limit_acts_before_the_one_of_the_web_server(self) -> None:
+        # mod_wsgi-express stops a worker whose request takes 60 s, unless atlaswebserver sets --request-timeout
+        assert misc.PDF_PLOT_TIMEOUT_SECONDS + misc.TERMINATE_GRACE_SECONDS < 60.0
+
+    def test_a_render_ends_when_its_web_worker_dies(self) -> None:
+        """The kernel releases the render slot of a dead worker, so its render must not continue."""
+        script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from atlasserver.forcephot import misc\n"
+            "def render(path):\n"
+            "    misc.exit_with_parent(path)\n"
+            "    path.write_bytes(b'%PDF-1.4 truncated')\n"
+            "    time.sleep(60)\n"
+            "if __name__ == '__main__':\n"
+            "    child = misc.PLOT_PROCESS_CONTEXT.Process(target=render, args=(Path(sys.argv[1]),))\n"
+            "    child.start()\n"
+            "    print(child.pid, flush=True)\n"
+            "    child.join()\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scriptpath = Path(tmpdir, "worker.py")
+            scriptpath.write_text(script, encoding="utf-8")
+            outputpath = Path(tmpdir, "job00001.partial.pdf")
+            worker = subprocess.Popen(
+                [sys.executable, str(scriptpath), str(outputpath)],
+                stdout=subprocess.PIPE,
+                text=True,
+                env={**os.environ, "PYTHONPATH": str(settings.BASE_DIR)},
+            )
+            try:
+                assert worker.stdout is not None
+                render = psutil.Process(int(worker.stdout.readline()))
+                deadline = time.monotonic() + 30
+                while not outputpath.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert outputpath.exists(), "the render did not start"
+            finally:
+                worker.kill()
+                worker.communicate()
+
+            try:
+                render.wait(timeout=10)
+            except psutil.TimeoutExpired:
+                render.kill()
+                msg = "the render continued after the death of its worker"
+                raise AssertionError(msg) from None
+            assert not outputpath.exists(), "the part of the PDF stayed after the death of the worker"
+
     def test_a_plotter_error_leaves_no_output_file(self) -> None:
         # the plotter can raise after it wrote a part of the PDF, and that part must not go public
         from atlasserver import plot_atlas_fp
@@ -10123,23 +10182,30 @@ class ProcessTimeoutTests(TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             outputpath = Path(tmpdir, "job00001.pdf")
 
-            with mock.patch.object(
-                plot_atlas_fp, "plotter", side_effect=lambda **_kwargs: partial_plot(outputpath, ValueError("no rows"))
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(
+                    plot_atlas_fp,
+                    "plotter",
+                    side_effect=lambda **_kwargs: partial_plot(outputpath, ValueError("no rows")),
+                ),
+                contextlib.redirect_stderr(stderr),
             ):
                 misc.make_pdf_plot_worker(Path(tmpdir, "job00001.txt"), 1, outputpath)
             assert not outputpath.exists(), "the part of the PDF stayed after a plotter error"
+            assert "ValueError: no rows" in stderr.getvalue(), "the cause of the failure is in no log"
 
-            # a full disk is not a property of the data file, so the child must not exit with 0
-            raised = False
-            with mock.patch.object(
-                plot_atlas_fp, "plotter", side_effect=lambda **_kwargs: partial_plot(outputpath, OSError("disk"))
-            ):
-                try:
-                    misc.make_pdf_plot_worker(Path(tmpdir, "job00001.txt"), 1, outputpath)
-                except OSError:
-                    raised = True
-            assert raised, "the worker hid an OSError, so the child exits with 0"
-            assert not outputpath.exists(), "the part of the PDF stayed after an OSError"
+            # a full disk or a lack of memory is not a property of the data file, so the child must not exit with 0
+            for error in (OSError("disk"), MemoryError("no memory")):
+                with self.subTest(error=type(error).__name__):
+                    raised = False
+                    with mock.patch.object(plot_atlas_fp, "plotter", side_effect=[partial_plot(outputpath, error)]):
+                        try:
+                            misc.make_pdf_plot_worker(Path(tmpdir, "job00001.txt"), 1, outputpath)
+                        except type(error):
+                            raised = True
+                    assert raised, "the worker hid the error, so the child exits with 0"
+                    assert not outputpath.exists(), "the part of the PDF stayed after the error"
 
 
 def matplotlib_accepts(path: Path) -> bool:
@@ -10220,10 +10286,13 @@ class PdfPlotViewTests(TestCase):
         # 404 would tell the client the plot does not exist, when in fact it is only slow, and
         # nothing retries a 404
         with self.result_file(), mock.patch.object(views, "make_pdf_plot", return_value=False):
-            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            responses = [self.client.get(reverse("taskpdfplot", args=[self.task.id])) for _ in range(2)]
 
-        assert response.status_code == 503, response.status_code
-        assert response["Retry-After"] == "30"
+        # the answer that starts the pause, and an answer during the pause
+        for response in responses:
+            assert response.status_code == 503, response.status_code
+            assert response["Retry-After"] == str(views.PDF_PLOT_DIED_SECONDS), response["Retry-After"]
+            assert "Refresh" not in response, "an open page would start the failed render again"
 
     def test_the_answer_stays_503_until_a_new_render_is_permitted(self) -> None:
         # a script can read a 404 as final, and a later render can succeed
@@ -10272,11 +10341,59 @@ class PdfPlotViewTests(TestCase):
             concurrent.append(self.client.get(reverse("taskpdfplot", args=[self.task.id])).status_code)
             return False
 
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_while_reentering):
+        # a second slot is free here, so only the lock of the task can refuse the second request
+        with (
+            self.result_file(),
+            mock.patch.object(views, "PDF_PLOT_RENDER_SLOTS", 2),
+            mock.patch.object(views, "make_pdf_plot", side_effect=render_while_reentering),
+        ):
             response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
         assert response.status_code == 503, response.status_code
         assert concurrent == [503], concurrent
+
+    def test_a_completed_render_is_published_and_served(self) -> None:
+        pdf = b"%PDF-1.4 complete"
+
+        def render(**kwargs: t.Any) -> bool:
+            # the child process gets these arguments, so their names must agree with the worker
+            inspect.signature(misc.make_pdf_plot_worker).bind(**kwargs)
+            kwargs["outputpath"].write_bytes(pdf)
+            return True
+
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render) as renders:
+            for _ in range(2):
+                response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+                assert response.status_code == 200, response.status_code
+                assert response.getvalue() == pdf
+
+            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
+            assert pdfpath.read_bytes() == pdf
+            leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
+
+        assert not leftovers, leftovers
+        assert renders.call_count == 1, renders.call_count
+
+    def test_a_plot_that_a_different_worker_published_is_not_rendered_again(self) -> None:
+        pdf = b"%PDF-1.4 complete"
+
+        @contextlib.contextmanager
+        def publish_before_the_lock(name: str) -> t.Any:
+            # the different worker publishes the plot after this request looked for it
+            Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf").write_bytes(pdf)
+            with locks.try_lock(name) as held:
+                yield held
+
+        with (
+            self.result_file(),
+            mock.patch.object(views, "try_lock", publish_before_the_lock),
+            mock.patch.object(views, "make_pdf_plot", return_value=False) as render,
+        ):
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            assert response.status_code == 200, response.status_code
+            assert response.getvalue() == pdf
+
+        render.assert_not_called()
 
     def test_the_lock_is_released_when_a_render_finishes(self) -> None:
         # a lock left behind would make the task's plot unavailable until it counted as abandoned
@@ -11722,7 +11839,7 @@ class LoginThrottleTests(TestCase):
 
 
 class PdfPlotRenderSlotTests(TestCase):
-    """A render holds a request thread for up to two minutes, and the site has two of them.
+    """A render holds a request thread for up to a minute, and the site has two of them.
 
     The per-task lock stops a herd on one task and says nothing about requests for other tasks, so
     nothing bounded the total. taskpdfplot needs no credentials and is not a DRF view, so no
@@ -11757,8 +11874,8 @@ class PdfPlotRenderSlotTests(TestCase):
                     free.append(slot)
         return free
 
-    def write_result_file(self, tmpdir: str) -> None:
-        prefix = Path(tmpdir, self.task.localresultfileprefix())
+    def write_result_file(self, tmpdir: str, task: Task | None = None) -> None:
+        prefix = Path(tmpdir, (task or self.task).localresultfileprefix())
         prefix.parent.mkdir(parents=True, exist_ok=True)
         prefix.with_suffix(".txt").write_text(RESULTFILE_HEADER + "\n")
 
@@ -11781,6 +11898,33 @@ class PdfPlotRenderSlotTests(TestCase):
         assert not render.called, "a render started with no slot free"
         assert response.status_code == 503, response.status_code
         assert response["Retry-After"] == "30"
+        # the PDF button is a plain link, and a browser ignores Retry-After
+        assert response["Refresh"] == str(views.PDF_PLOT_REFRESH_SECONDS), response["Refresh"]
+
+    def test_no_render_starts_while_the_plot_of_a_different_task_renders(self) -> None:
+        # the site has two single-threaded workers, so a second render leaves none for the other pages
+        other = Task.objects.create(user=self.user, ra=3.0, dec=4.0, finishtimestamp=timezone.now(), request_type="FP")
+        rendered: list[int] = []
+        concurrent: list[int] = []
+
+        def render_while_another_is_requested(**kwargs: t.Any) -> bool:
+            rendered.append(kwargs["taskid"])
+            if kwargs["taskid"] == self.task.id:
+                concurrent.append(self.client.get(reverse("taskpdfplot", args=[other.id])).status_code)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
+            self.write_result_file(tmpdir)
+            self.write_result_file(tmpdir, other)
+            with mock.patch.object(views, "make_pdf_plot", side_effect=render_while_another_is_requested):
+                self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+                assert rendered == [self.task.id], f"a second render started during the first: {rendered}"
+                assert concurrent == [503], concurrent
+
+                # the refusal leaves no record, so the plot renders when the slot is free
+                self.client.get(reverse("taskpdfplot", args=[other.id]))
+
+        assert rendered == [self.task.id, other.id], rendered
 
     def test_a_slot_is_released_once_the_render_is_done(self) -> None:
         self.request_plot()

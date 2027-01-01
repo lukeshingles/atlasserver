@@ -1,7 +1,12 @@
 import contextlib
+import logging
 import multiprocessing
+import os
 import re
+import threading
+import traceback
 import typing as t
+from multiprocessing.connection import wait as wait_for_sentinel
 from pathlib import Path
 
 import fundamentals.logs
@@ -13,9 +18,14 @@ if t.TYPE_CHECKING:
     import datetime as dt
     from multiprocessing.process import BaseProcess
 
-# How long a forked PDF render may run before it is killed. Generous: a large result file
-# legitimately takes a while, and the point is to bound a hang, not to police slow plots.
-PDF_PLOT_TIMEOUT_SECONDS: t.Final = 120.0
+logger = logging.getLogger(__name__)
+
+# How long a PDF render may run before it is killed. Generous: a large result file legitimately
+# takes a while, and the point is to bound a hang, not to police slow plots.
+#
+# mod_wsgi stops a worker whose request takes 60 s, and the code after the render then never runs.
+# Keep the sum of this limit and TERMINATE_GRACE_SECONDS below 60 s, with a margin of some seconds.
+PDF_PLOT_TIMEOUT_SECONDS: t.Final = 50.0
 
 # grace between SIGTERM and SIGKILL for that process
 TERMINATE_GRACE_SECONDS: t.Final = 5.0
@@ -205,11 +215,35 @@ def datetime_to_mjd(dtime: dt.datetime) -> float:
     return julian.to_jd(dtime) - 2400000.5
 
 
+def exit_with_parent(outputpath: Path) -> None:
+    """End this child process, and remove its output file, when the process that started it ends.
+
+    The web worker holds the render slot and applies the time limit. The kernel releases the slot
+    when the worker dies. Without this thread, the render then continues with no slot and no limit.
+    """
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def watch() -> None:
+        wait_for_sentinel([parent.sentinel])
+        try:
+            outputpath.unlink(missing_ok=True)
+        finally:
+            # not sys.exit, which ends only this thread
+            os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def make_pdf_plot_worker(localresultfile: Path, taskid: int, outputpath: Path) -> None:
     """Render the PDF plot of a task's result file at outputpath, in the child process of make_pdf_plot.
 
     The caller checks for the file, so a failed render only leaves no file there.
     """
+    # before the import below, which can take some seconds
+    exit_with_parent(outputpath)
+
     # deferred: plot_atlas_fp imports matplotlib, and matplotlib imports numpy. This function only
     # runs in the process that make_pdf_plot starts. A module-scope import would put both of them
     # in each web worker, because views imports misc for splitradeclist and the country helpers.
@@ -226,12 +260,14 @@ def make_pdf_plot_worker(localresultfile: Path, taskid: int, outputpath: Path) -
             objectName=f"Task {taskid}",
             plotType="pdf",
         ).plot()
-    except OSError:
-        # For example a full disk. The data file is not the cause, so the child exits with an
-        # error code, and the caller does not record the data file as one that gives no plot.
+    except OSError, MemoryError:
+        # For example a full disk or a lack of memory. The data file is not the cause, so the child
+        # exits with an error code. The caller then does not record the file as one that gives no plot.
         outputpath.unlink(missing_ok=True)
         raise
     except Exception:  # noqa: BLE001
+        # stderr of the child is the error log of the web server, and the caller sees only the exit code
+        traceback.print_exc()
         outputpath.unlink(missing_ok=True)
 
 
@@ -240,8 +276,15 @@ def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool | None:
 
     Return True if it exited with code 0, and False if this function killed it at its time limit.
     Return None if it ended in a different way, for example with an error code or by a signal.
+    Return None also if it did not start.
     """
-    proc.start()
+    try:
+        proc.start()
+    except OSError:
+        # for example, the server has no memory or no process for the child
+        logger.exception("A child process did not start")
+        return None
+
     proc.join(timeout)
 
     timed_out = proc.is_alive()
@@ -266,7 +309,8 @@ def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool | None:
 def make_pdf_plot(*args, timeout: float = PDF_PLOT_TIMEOUT_SECONDS, **kwargs) -> bool | None:
     """Render a task's PDF plot in a child process. Give the result of run_process_with_timeout.
 
-    False is a child that run_process_with_timeout killed after `timeout`, and None is a child that died.
+    False is a child that run_process_with_timeout killed after `timeout`, and None is a child
+    that died or did not start.
 
     matplotlib has to run in its own process or it crashes the caller, and that process is also the
     only place a time limit can be imposed: plot_atlas_fp is third-party code run against a

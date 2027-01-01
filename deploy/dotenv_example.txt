@@ -16,6 +16,9 @@ export ATLASSERVER_DJANGO_MYSQL_PASSWORD='PASSWORD'
 
 export MAXMIND_LICENSE_KEY=''
 
+# The web server has ATLASSERVER_NPROCESSES multiplied by ATLASSERVER_NTHREADPERPROC request threads.
+# Keep this product above PDF_PLOT_RENDER_SLOTS in atlasserver/forcephot/views.py. The renders of
+# PDF plots then leave one thread for the other pages.
 export ATLASSERVER_NPROCESSES='4'
 export ATLASSERVER_NTHREADPERPROC='1'
 
