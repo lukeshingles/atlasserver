@@ -7595,7 +7595,7 @@ class CallbackUrlResolutionTests(TestCase):
     per row and then once more per row: a radeclist copies callback_url into every row,
     splitradeclist validates each row, and views.create validates the whole list again. Answered
     once per request, that is one lookup for a 100-line request rather than 200, on a site with
-    two single-threaded workers.
+    a few single-threaded workers.
     """
 
     def setUp(self) -> None:
@@ -10090,10 +10090,12 @@ class ProcessTimeoutTests(TestCase):
         proc = Process(target=time.sleep, args=(300,))
 
         started = time.monotonic()
-        completed = misc.run_process_with_timeout(proc, timeout=0.5)
+        with self.assertLogs("atlasserver", level="ERROR") as logs:
+            completed = misc.run_process_with_timeout(proc, timeout=0.5)
         elapsed = time.monotonic() - started
 
         assert completed is False
+        assert "exceeded its time limit" in logs.output[0], logs.output
         assert elapsed < 30.0, f"took {elapsed:.1f}s, so it waited for the child rather than killing it"
 
         # run_process_with_timeout closed the handle, which Process.close() only permits once the
@@ -10105,19 +10107,22 @@ class ProcessTimeoutTests(TestCase):
         msg = "the process handle is still open, so the child was never reaped"
         raise AssertionError(msg)
 
-    def test_a_process_that_dies_reports_neither_success_nor_a_timeout(self) -> None:
-        # a child that a signal or an error ends can leave a truncated PDF, or no PDF from a good
-        # data file. Neither of them is a result of the data file.
-        assert misc.run_process_with_timeout(Process(target=os._exit, args=(1,)), timeout=30.0) is None
+    def test_a_process_that_dies_reports_failure(self) -> None:
+        # a child that a signal or an error ends can leave a truncated PDF
+        proc = Process(target=os._exit, args=(1,), name="the render")
+        with self.assertLogs("atlasserver", level="ERROR") as logs:
+            assert misc.run_process_with_timeout(proc, timeout=30.0) is False
 
-    def test_a_process_that_cannot_start_reports_a_process_that_died(self) -> None:
+        assert "the render died" in logs.output[0], logs.output
+
+    def test_a_process_that_cannot_start_reports_failure(self) -> None:
         # an exception here gives a 500 and an error mail for each anonymous request
         proc = mock.Mock(start=mock.Mock(side_effect=BlockingIOError("no process for the child")))
 
         with self.assertLogs("atlasserver", level="ERROR") as logs:
-            assert misc.run_process_with_timeout(proc, timeout=30.0) is None
+            assert misc.run_process_with_timeout(proc, timeout=30.0) is False
 
-        assert any("did not start" in line for line in logs.output), logs.output
+        assert "did not start" in logs.output[0], logs.output
 
     def test_the_time_limit_acts_before_the_one_of_the_web_server(self) -> None:
         # mod_wsgi-express stops a worker whose request takes 60 s, unless atlaswebserver sets --request-timeout
@@ -10234,13 +10239,17 @@ class PdfPlotViewTests(TestCase):
         caches["taskderived"].clear()
 
     @contextlib.contextmanager
-    def result_file(self):
-        """Give the task a result file but no PDF, so the view has to generate one."""
+    def result_file(self, *others: Task) -> t.Any:
+        """Give the task, and each of the others, a result file but no PDF, so the view has to generate one.
+
+        The value is the path of the PDF of the task.
+        """
         with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
-            resultfile = Path(tmpdir, f"{self.task.localresultfileprefix()}.txt")
-            resultfile.parent.mkdir(parents=True, exist_ok=True)
-            resultfile.touch()
-            yield
+            for task in (self.task, *others):
+                resultfile = Path(tmpdir, f"{task.localresultfileprefix()}.txt")
+                resultfile.parent.mkdir(parents=True, exist_ok=True)
+                resultfile.touch()
+            yield Path(tmpdir, f"{self.task.localresultfileprefix()}.pdf")
 
     def test_the_render_path_is_still_named_as_a_pdf(self) -> None:
         """plot_atlas_fp calls plt.savefig(path) with no explicit format.
@@ -10266,7 +10275,7 @@ class PdfPlotViewTests(TestCase):
         assert matplotlib_accepts(outputpath), outputpath
 
     def test_the_render_path_is_unique_per_request(self) -> None:
-        # two concurrent renders must not share a path, or one truncates the other's output
+        # The child of a dead worker can continue for a moment. It must not write to the file of the next render.
         seen = []
 
         def capture(**kwargs):
@@ -10282,70 +10291,73 @@ class PdfPlotViewTests(TestCase):
         assert len(seen) == 2, seen
         assert seen[0] != seen[1], seen
 
-    def test_a_timed_out_render_returns_503_rather_than_404(self) -> None:
-        # 404 would tell the client the plot does not exist, when in fact it is only slow, and
-        # nothing retries a 404
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", return_value=False):
-            responses = [self.client.get(reverse("taskpdfplot", args=[self.task.id])) for _ in range(2)]
-
-        # the answer that starts the pause, and an answer during the pause
-        for response in responses:
-            assert response.status_code == 503, response.status_code
-            assert response["Retry-After"] == str(views.PDF_PLOT_DIED_SECONDS), response["Retry-After"]
-            assert "Refresh" not in response, "an open page would start the failed render again"
-
     def test_the_answer_stays_503_until_a_new_render_is_permitted(self) -> None:
-        # a script can read a 404 as final, and a later render can succeed
+        # A script can read a 404 as final, and a later render can succeed. The view needs no
+        # credentials, and each render can hold a worker until the time limit, so the pause is necessary.
         url = reverse("taskpdfplot", args=[self.task.id])
-        for completed in (False, None):
-            with (
-                self.subTest(completed=completed),
-                self.result_file(),
-                mock.patch.object(views, "make_pdf_plot", return_value=completed) as render,
-                self.assertLogs("atlasserver", level="WARNING"),
-            ):
-                first = self.client.get(url)
-                second = self.client.get(url)
+        with (
+            self.result_file() as pdfpath,
+            mock.patch.object(views, "make_pdf_plot", return_value=False) as render,
+        ):
+            # the answer that starts the pause, and an answer during the pause
+            for _ in range(2):
+                response = self.client.get(url)
+                assert response.status_code == 503, response.status_code
+                assert response["Retry-After"] == str(views.PDF_PLOT_DIED_SECONDS), response["Retry-After"]
+                assert "Refresh" not in response, "an open page would start the failed render again"
+            assert render.call_count == 1, render.call_count
 
-                assert (first.status_code, second.status_code) == (503, 503)
-                assert render.call_count == 1, render.call_count
+            # a plot that exists goes to the client, also with a record of a failure
+            pdfpath.write_bytes(b"%PDF-1.4 complete")
+            assert self.client.get(url).status_code == 200
+            pdfpath.unlink()
 
-                # a plot that exists goes to the client, also with a record of a failure
-                pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
-                pdfpath.write_bytes(b"%PDF-1.4 complete")
-                assert self.client.get(url).status_code in {200, 302}
-                pdfpath.unlink()
+            self.task.forget_derived_cache()
+            assert self.client.get(url).status_code == 503
+            assert render.call_count == 2, render.call_count
 
-                self.task.forget_derived_cache()
-                assert self.client.get(url).status_code == 503
-                assert render.call_count == 2, render.call_count
-            caches["taskderived"].clear()
-
-    def test_a_timed_out_render_is_not_repeated_immediately(self) -> None:
-        # the view needs no credentials, and each render holds a worker until the time limit
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", return_value=False) as render:
-            for _ in range(3):
-                self.client.get(reverse("taskpdfplot", args=[self.task.id]))
-
-        assert render.call_count == 1, render.call_count
-
-    def test_only_one_render_runs_at_a_time_for_a_task(self) -> None:
-        """The queue page links a PDF for every finished task, so concurrent hits are routine.
-
-        Without the lock each one forks its own matplotlib for the same missing file.
-        """
-        concurrent: list[int] = []
-
-        def render_while_reentering(*_args: t.Any, **_kwargs: t.Any) -> bool:
-            # a second request arriving while this one is rendering must not start its own
-            concurrent.append(self.client.get(reverse("taskpdfplot", args=[self.task.id])).status_code)
-            return False
-
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_while_reentering):
+    def test_no_render_starts_while_a_different_worker_holds_the_lock(self) -> None:
+        with (
+            self.result_file(),
+            mock.patch.object(views, "make_pdf_plot", return_value=True) as render,
+            locks.try_lock(views.PDF_PLOT_RENDER_LOCK) as held,
+        ):
+            assert held
             response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
+        render.assert_not_called()
         assert response.status_code == 503, response.status_code
-        assert concurrent == [503], concurrent
+        assert response["Retry-After"] == "30"
+        # the PDF button is a plain link, and a browser ignores Retry-After
+        assert response["Refresh"] == str(views.PDF_PLOT_REFRESH_SECONDS), response["Refresh"]
+
+    def test_no_render_starts_while_the_plot_of_a_different_task_renders(self) -> None:
+        """A second render could take the last worker of the site; see PDF_PLOT_RENDER_LOCK.
+
+        taskpdfplot needs no credentials and is not a DRF view, so no throttle reaches it.
+        """
+        other = Task.objects.create(user=self.user, ra=3.0, dec=4.0, finishtimestamp=timezone.now())
+        rendered: list[int] = []
+        concurrent: list[int] = []
+
+        def render_while_another_is_requested(**kwargs: t.Any) -> bool:
+            rendered.append(kwargs["taskid"])
+            if kwargs["taskid"] == self.task.id:
+                concurrent.append(self.client.get(reverse("taskpdfplot", args=[other.id])).status_code)
+            return True
+
+        with (
+            self.result_file(other),
+            mock.patch.object(views, "make_pdf_plot", side_effect=render_while_another_is_requested),
+        ):
+            self.client.get(reverse("taskpdfplot", args=[self.task.id]))
+            assert rendered == [self.task.id], f"a second render started during the first: {rendered}"
+            assert concurrent == [503], concurrent
+
+            # the refusal leaves no record, so the plot renders when the lock is free
+            self.client.get(reverse("taskpdfplot", args=[other.id]))
+
+        assert rendered == [self.task.id, other.id], rendered
 
     def test_a_completed_render_is_published_and_served(self) -> None:
         pdf = b"%PDF-1.4 complete"
@@ -10356,13 +10368,12 @@ class PdfPlotViewTests(TestCase):
             kwargs["outputpath"].write_bytes(pdf)
             return True
 
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render) as renders:
+        with self.result_file() as pdfpath, mock.patch.object(views, "make_pdf_plot", side_effect=render) as renders:
             for _ in range(2):
                 response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
                 assert response.status_code == 200, response.status_code
                 assert response.getvalue() == pdf
 
-            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
             assert pdfpath.read_bytes() == pdf
             leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
 
@@ -10375,12 +10386,12 @@ class PdfPlotViewTests(TestCase):
         @contextlib.contextmanager
         def publish_before_the_lock(name: str) -> t.Any:
             # the different worker publishes the plot after this request looked for it
-            Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf").write_bytes(pdf)
+            pdfpath.write_bytes(pdf)
             with locks.try_lock(name) as held:
                 yield held
 
         with (
-            self.result_file(),
+            self.result_file() as pdfpath,
             mock.patch.object(views, "try_lock", publish_before_the_lock),
             mock.patch.object(views, "make_pdf_plot", return_value=False) as render,
         ):
@@ -10389,14 +10400,6 @@ class PdfPlotViewTests(TestCase):
             assert response.getvalue() == pdf
 
         render.assert_not_called()
-
-    def test_the_lock_is_released_when_a_render_finishes(self) -> None:
-        # a lock that stays held would stop each later render of the site
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", return_value=False):
-            self.client.get(reverse("taskpdfplot", args=[self.task.id]))
-
-        with locks.try_lock(views.PDF_PLOT_RENDER_LOCK) as held:
-            assert held, "the render lock is still held after the render"
 
     def test_a_render_that_makes_no_file_is_not_repeated(self) -> None:
         """The view needs no credentials, and a render starts a new interpreter with matplotlib.
@@ -10439,9 +10442,8 @@ class PdfPlotViewTests(TestCase):
             kwargs["outputpath"].touch()
             return True
 
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_empty):
+        with self.result_file() as pdfpath, mock.patch.object(views, "make_pdf_plot", side_effect=render_empty):
             response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
-            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
             assert not pdfpath.exists(), "the view published the empty render"
             leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
 
@@ -10455,25 +10457,23 @@ class PdfPlotViewTests(TestCase):
         record at all would start a new render on each anonymous request.
         """
 
-        def render_and_die(**kwargs: t.Any) -> None:
+        def render_and_die(**kwargs: t.Any) -> bool:
             kwargs["outputpath"].write_bytes(b"%PDF-1.4 truncated")
+            return False
 
         cache = caches["taskderived"]
         with (
-            self.result_file(),
+            self.result_file() as pdfpath,
             mock.patch.object(views, "make_pdf_plot", side_effect=render_and_die),
             mock.patch.object(cache, "set", wraps=cache.set) as cacheset,
-            self.assertLogs("atlasserver", level="WARNING") as logs,
         ):
             response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
-            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
             assert not pdfpath.exists(), "the view published the render of a child that died"
 
         assert response.status_code == 503, response.status_code
         cacheset.assert_called_once_with(
             misc.pdfplot_failed_cachekey(self.task.id), views.PDF_PLOT_PAUSED, timeout=views.PDF_PLOT_DIED_SECONDS
         )
-        assert any("died" in line for line in logs.output), logs.output
 
     def test_a_task_deleted_during_the_render_gets_no_pdf(self) -> None:
         """Task.delete removes the files before the render ends, and the web server serves results without Django.
@@ -10486,9 +10486,8 @@ class PdfPlotViewTests(TestCase):
             Task.objects.get(id=self.task.id).delete()
             return True
 
-        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_then_delete):
+        with self.result_file() as pdfpath, mock.patch.object(views, "make_pdf_plot", side_effect=render_then_delete):
             response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
-            pdfpath = Path(settings.STATIC_ROOT, f"{self.task.localresultfileprefix()}.pdf")
             assert not pdfpath.exists(), "the view published the plot of a deleted task"
             leftovers = list(pdfpath.parent.glob("*.partial.pdf"))
 
@@ -11831,73 +11830,6 @@ class LoginThrottleTests(TestCase):
 
         assert response.status_code == 200, response.content
         assert "token" in response.json()
-
-
-class PdfPlotRenderLockTests(TestCase):
-    """A render holds a request thread for up to a minute, and the site has two of them.
-
-    taskpdfplot needs no credentials and is not a DRF view, so no throttle reaches it. Without one
-    lock for the site, a few requests for distinct tasks with no .pdf yet could occupy every worker
-    at once and stop the site answering anything, the login page included.
-    """
-
-    def setUp(self) -> None:
-        self.user = User.objects.create_user(username="pdflock", email="pl@example.com", password=None)
-        self.task = Task.objects.create(
-            user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now(), request_type="FP"
-        )
-        # a render that makes no file leaves a record in this cache, and the task ids repeat
-        caches["taskderived"].clear()
-
-    def tearDown(self) -> None:
-        caches["taskderived"].clear()
-
-    def write_result_file(self, tmpdir: str, task: Task | None = None) -> None:
-        prefix = Path(tmpdir, (task or self.task).localresultfileprefix())
-        prefix.parent.mkdir(parents=True, exist_ok=True)
-        prefix.with_suffix(".txt").write_text(RESULTFILE_HEADER + "\n")
-
-    def test_no_render_starts_while_a_different_worker_holds_the_lock(self) -> None:
-        with (
-            tempfile.TemporaryDirectory() as tmpdir,
-            override_settings(STATIC_ROOT=tmpdir),
-            mock.patch.object(views, "make_pdf_plot", return_value=True) as render,
-            locks.try_lock(views.PDF_PLOT_RENDER_LOCK) as held,
-        ):
-            assert held
-            self.write_result_file(tmpdir)
-            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
-
-        render.assert_not_called()
-        assert response.status_code == 503, response.status_code
-        assert response["Retry-After"] == "30"
-        # the PDF button is a plain link, and a browser ignores Retry-After
-        assert response["Refresh"] == str(views.PDF_PLOT_REFRESH_SECONDS), response["Refresh"]
-
-    def test_no_render_starts_while_the_plot_of_a_different_task_renders(self) -> None:
-        # the site has two single-threaded workers, so a second render leaves none for the other pages
-        other = Task.objects.create(user=self.user, ra=3.0, dec=4.0, finishtimestamp=timezone.now(), request_type="FP")
-        rendered: list[int] = []
-        concurrent: list[int] = []
-
-        def render_while_another_is_requested(**kwargs: t.Any) -> bool:
-            rendered.append(kwargs["taskid"])
-            if kwargs["taskid"] == self.task.id:
-                concurrent.append(self.client.get(reverse("taskpdfplot", args=[other.id])).status_code)
-            return True
-
-        with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
-            self.write_result_file(tmpdir)
-            self.write_result_file(tmpdir, other)
-            with mock.patch.object(views, "make_pdf_plot", side_effect=render_while_another_is_requested):
-                self.client.get(reverse("taskpdfplot", args=[self.task.id]))
-                assert rendered == [self.task.id], f"a second render started during the first: {rendered}"
-                assert concurrent == [503], concurrent
-
-                # the refusal leaves no record, so the plot renders when the lock is free
-                self.client.get(reverse("taskpdfplot", args=[other.id]))
-
-        assert rendered == [self.task.id, other.id], rendered
 
 
 class LockFileTests(TestCase):

@@ -6,7 +6,6 @@ import functools
 import hashlib
 import logging
 import math
-import os
 import statistics
 import time
 import typing as t
@@ -2590,39 +2589,29 @@ def _render_pdfplot(taskid: int, resultfilepath: Path, pdfpath: Path) -> HttpRes
         # worker can continue for a moment after the kernel releases the lock.
         # The uniqueness goes in the stem so .pdf stays the suffix: plot_atlas_fp calls
         # savefig() with no explicit format, and matplotlib infers it from the extension.
-        renderpath = pdfpath.with_name(f"{pdfpath.stem}.{os.getpid()}.{uuid.uuid4().hex}.partial{pdfpath.suffix}")
+        renderpath = pdfpath.with_name(f"{pdfpath.stem}.{uuid.uuid4().hex}.partial{pdfpath.suffix}")
 
         try:
-            # True: the child exited with code 0. False: the time limit killed it. None: it died.
-            completed = make_pdf_plot(taskid=taskid, localresultfile=resultfilepath, outputpath=renderpath)
-
-            if completed is None:
-                # A signal or an error ended the child, and the file can be a part of a PDF.
-                # The cause is usually not the data file, so the record of the failure is short.
-                # An error, because the log file of the production server records no warning.
-                logger.error("PDF plot generation for task %d died before it completed", taskid)
+            if not make_pdf_plot(taskid=taskid, localresultfile=resultfilepath, outputpath=renderpath):
+                # The file can be a part of a PDF. The cause is usually not the data file, so the
+                # record of the failure is short. Without a record, each anonymous request could
+                # hold a worker for the whole time limit.
                 return _pause_pdfplot(taskid)
 
-            if completed and renderpath.is_file() and renderpath.stat().st_size > 0:
+            if renderpath.is_file() and renderpath.stat().st_size > 0:
                 # The lock on the row orders this rename with Task.delete, remove_old_tasks and
                 # the delete of an account: each of them locks the row before it removes the
                 # files. Thus a task that goes during the render gets no PDF after its files went.
                 with transaction.atomic():
                     if list(Task.live().select_for_update().filter(id=taskid).values_list("id", flat=True)):
                         renderpath.replace(pdfpath)
-            elif completed:
+            else:
                 # The render ended and made no file, for example because the plotter refused
                 # each row. The same file gives the same result, so the next request does not
                 # start a new render; see taskpdfplot.
                 caches["taskderived"].set(pdfplot_failed_cachekey(taskid), True, timeout=PDF_PLOT_FAILURE_SECONDS)
         finally:
             renderpath.unlink(missing_ok=True)
-
-        if completed is False:
-            logger.error("PDF plot generation for task %d exceeded its time limit and was killed", taskid)
-            # A second render of the same file usually takes the same time. Without this record,
-            # each anonymous request holds a worker for the whole time limit.
-            return _pause_pdfplot(taskid)
 
     return None
 

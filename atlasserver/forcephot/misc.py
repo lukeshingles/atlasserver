@@ -6,7 +6,6 @@ import re
 import threading
 import traceback
 import typing as t
-from multiprocessing.connection import wait as wait_for_sentinel
 from pathlib import Path
 
 import fundamentals.logs
@@ -226,7 +225,7 @@ def exit_with_parent(outputpath: Path) -> None:
         return
 
     def watch() -> None:
-        wait_for_sentinel([parent.sentinel])
+        parent.join()
         try:
             outputpath.unlink(missing_ok=True)
         finally:
@@ -271,19 +270,18 @@ def make_pdf_plot_worker(localresultfile: Path, taskid: int, outputpath: Path) -
         outputpath.unlink(missing_ok=True)
 
 
-def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool | None:
-    """Start `proc` and wait for it, killing it if it overruns.
+def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool:
+    """Start `proc` and wait for it, killing it if it overruns. Return True if it exited with code 0.
 
-    Return True if it exited with code 0, and False if this function killed it at its time limit.
-    Return None if it ended in a different way, for example with an error code or by a signal.
-    Return None also if it did not start.
+    For each other result, log the cause with the name of the process, and return False. The log
+    level is an error, because the log file of the production server records no warning.
     """
     try:
         proc.start()
     except OSError:
         # for example, the server has no memory or no process for the child
-        logger.exception("A child process did not start")
-        return None
+        logger.exception("%s did not start", proc.name)
+        return False
 
     proc.join(timeout)
 
@@ -301,16 +299,18 @@ def run_process_with_timeout(proc: BaseProcess, timeout: float) -> bool | None:
     exitcode = proc.exitcode
     proc.close()
     if timed_out:
+        logger.error("%s exceeded its time limit and was killed", proc.name)
         return False
 
-    return True if exitcode == 0 else None
+    if exitcode != 0:
+        logger.error("%s died before it completed", proc.name)
+        return False
+
+    return True
 
 
-def make_pdf_plot(*args, timeout: float = PDF_PLOT_TIMEOUT_SECONDS, **kwargs) -> bool | None:
+def make_pdf_plot(taskid: int, *, timeout: float = PDF_PLOT_TIMEOUT_SECONDS, **kwargs) -> bool:
     """Render a task's PDF plot in a child process. Give the result of run_process_with_timeout.
-
-    False is a child that run_process_with_timeout killed after `timeout`, and None is a child
-    that died or did not start.
 
     matplotlib has to run in its own process or it crashes the caller, and that process is also the
     only place a time limit can be imposed: plot_atlas_fp is third-party code run against a
@@ -318,7 +318,11 @@ def make_pdf_plot(*args, timeout: float = PDF_PLOT_TIMEOUT_SECONDS, **kwargs) ->
     long as it takes, so enough slow plots exhaust the pool.
     """
     # every argument is pickled to reach the spawned child
-    proc = PLOT_PROCESS_CONTEXT.Process(target=make_pdf_plot_worker, args=args, kwargs=kwargs)
+    proc = PLOT_PROCESS_CONTEXT.Process(
+        target=make_pdf_plot_worker,
+        name=f"PDF plot generation for task {taskid}",
+        kwargs={"taskid": taskid, **kwargs},
+    )
     return run_process_with_timeout(proc, timeout)
 
 
