@@ -218,8 +218,8 @@ def datetime_to_mjd(dtime: dt.datetime) -> float:
 def exit_with_parent(outputpath: Path) -> None:
     """End this child process, and remove its output file, when the process that started it ends.
 
-    The web worker holds the render slot and applies the time limit. The kernel releases the slot
-    when the worker dies. Without this thread, the render then continues with no slot and no limit.
+    The web worker holds the render lock and applies the time limit. The kernel releases the lock
+    when the worker dies. Without this thread, the render then continues with no lock and no limit.
     """
     parent = multiprocessing.parent_process()
     if parent is None:

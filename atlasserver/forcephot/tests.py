@@ -10124,7 +10124,7 @@ class ProcessTimeoutTests(TestCase):
         assert misc.PDF_PLOT_TIMEOUT_SECONDS + misc.TERMINATE_GRACE_SECONDS < 60.0
 
     def test_a_render_ends_when_its_web_worker_dies(self) -> None:
-        """The kernel releases the render slot of a dead worker, so its render must not continue."""
+        """The kernel releases the render lock of a dead worker, so its render must not continue."""
         script = (
             "import sys, time\n"
             "from pathlib import Path\n"
@@ -10341,12 +10341,7 @@ class PdfPlotViewTests(TestCase):
             concurrent.append(self.client.get(reverse("taskpdfplot", args=[self.task.id])).status_code)
             return False
 
-        # a second slot is free here, so only the lock of the task can refuse the second request
-        with (
-            self.result_file(),
-            mock.patch.object(views, "PDF_PLOT_RENDER_SLOTS", 2),
-            mock.patch.object(views, "make_pdf_plot", side_effect=render_while_reentering),
-        ):
+        with self.result_file(), mock.patch.object(views, "make_pdf_plot", side_effect=render_while_reentering):
             response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
         assert response.status_code == 503, response.status_code
@@ -10396,19 +10391,19 @@ class PdfPlotViewTests(TestCase):
         render.assert_not_called()
 
     def test_the_lock_is_released_when_a_render_finishes(self) -> None:
-        # a lock left behind would make the task's plot unavailable until it counted as abandoned
+        # a lock that stays held would stop each later render of the site
         with self.result_file(), mock.patch.object(views, "make_pdf_plot", return_value=False):
             self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
-        with locks.try_lock(f"pdfplot-lock-{self.task.id}") as held:
-            assert held, "the per-task lock was left behind"
+        with locks.try_lock(views.PDF_PLOT_RENDER_LOCK) as held:
+            assert held, "the render lock is still held after the render"
 
     def test_a_render_that_makes_no_file_is_not_repeated(self) -> None:
         """The view needs no credentials, and a render starts a new interpreter with matplotlib.
 
         A result file whose rows the plotter refuses gives no PDF each time. Without a record of
         the failure, each request for it starts a new render, and a loop of such requests keeps
-        the render slots of the site busy.
+        the render lock of the site held.
         """
         renders: list[None] = []
 
@@ -11838,64 +11833,42 @@ class LoginThrottleTests(TestCase):
         assert "token" in response.json()
 
 
-class PdfPlotRenderSlotTests(TestCase):
+class PdfPlotRenderLockTests(TestCase):
     """A render holds a request thread for up to a minute, and the site has two of them.
 
-    The per-task lock stops a herd on one task and says nothing about requests for other tasks, so
-    nothing bounded the total. taskpdfplot needs no credentials and is not a DRF view, so no
-    throttle reaches it either: a few requests for distinct tasks with no .pdf yet could occupy
-    every worker at once and stop the site answering anything, the login page included.
+    taskpdfplot needs no credentials and is not a DRF view, so no throttle reaches it. Without one
+    lock for the site, a few requests for distinct tasks with no .pdf yet could occupy every worker
+    at once and stop the site answering anything, the login page included.
     """
 
     def setUp(self) -> None:
-        self.user = User.objects.create_user(username="pdfslot", email="ps@example.com", password=None)
+        self.user = User.objects.create_user(username="pdflock", email="pl@example.com", password=None)
         self.task = Task.objects.create(
             user=self.user, ra=1.0, dec=2.0, finishtimestamp=timezone.now(), request_type="FP"
         )
-        # the slots this test holds, released by tearDown
-        self.heldslots = contextlib.ExitStack()
         # a render that makes no file leaves a record in this cache, and the task ids repeat
         caches["taskderived"].clear()
 
     def tearDown(self) -> None:
-        self.heldslots.close()
         caches["taskderived"].clear()
-
-    def take_every_slot(self) -> None:
-        for slot in range(views.PDF_PLOT_RENDER_SLOTS):
-            assert self.heldslots.enter_context(locks.try_lock(f"pdfplot-slot-{slot}"))
-
-    @staticmethod
-    def free_slots() -> list[int]:
-        free = []
-        for slot in range(views.PDF_PLOT_RENDER_SLOTS):
-            with locks.try_lock(f"pdfplot-slot-{slot}") as held:
-                if held:
-                    free.append(slot)
-        return free
 
     def write_result_file(self, tmpdir: str, task: Task | None = None) -> None:
         prefix = Path(tmpdir, (task or self.task).localresultfileprefix())
         prefix.parent.mkdir(parents=True, exist_ok=True)
         prefix.with_suffix(".txt").write_text(RESULTFILE_HEADER + "\n")
 
-    def request_plot(self) -> t.Any:
-        with tempfile.TemporaryDirectory() as tmpdir, override_settings(STATIC_ROOT=tmpdir):
+    def test_no_render_starts_while_a_different_worker_holds_the_lock(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            override_settings(STATIC_ROOT=tmpdir),
+            mock.patch.object(views, "make_pdf_plot", return_value=True) as render,
+            locks.try_lock(views.PDF_PLOT_RENDER_LOCK) as held,
+        ):
+            assert held
             self.write_result_file(tmpdir)
-            with mock.patch.object(views, "make_pdf_plot", return_value=True) as render:
-                return self.client.get(reverse("taskpdfplot", args=[self.task.id])), render
+            response = self.client.get(reverse("taskpdfplot", args=[self.task.id]))
 
-    def test_a_render_starts_while_a_slot_is_free(self) -> None:
-        _response, render = self.request_plot()
-
-        assert render.called, "no render was attempted with every slot free"
-
-    def test_no_render_starts_when_every_slot_is_taken(self) -> None:
-        self.take_every_slot()
-
-        response, render = self.request_plot()
-
-        assert not render.called, "a render started with no slot free"
+        render.assert_not_called()
         assert response.status_code == 503, response.status_code
         assert response["Retry-After"] == "30"
         # the PDF button is a plain link, and a browser ignores Retry-After
@@ -11921,25 +11894,10 @@ class PdfPlotRenderSlotTests(TestCase):
                 assert rendered == [self.task.id], f"a second render started during the first: {rendered}"
                 assert concurrent == [503], concurrent
 
-                # the refusal leaves no record, so the plot renders when the slot is free
+                # the refusal leaves no record, so the plot renders when the lock is free
                 self.client.get(reverse("taskpdfplot", args=[other.id]))
 
         assert rendered == [self.task.id, other.id], rendered
-
-    def test_a_slot_is_released_once_the_render_is_done(self) -> None:
-        self.request_plot()
-
-        assert self.free_slots() == list(range(views.PDF_PLOT_RENDER_SLOTS)), "a slot is still held after the render"
-
-    def test_the_per_task_lock_is_released_even_when_no_slot_is_free(self) -> None:
-        # the lock is claimed before the slot, so an early return must still give it back or the
-        # task cannot be rendered again until the lock counts as abandoned
-        self.take_every_slot()
-
-        self.request_plot()
-
-        with locks.try_lock(f"pdfplot-lock-{self.task.id}") as held:
-            assert held, "the per-task lock was left behind"
 
 
 class LockFileTests(TestCase):
@@ -14036,7 +13994,7 @@ class ErrorMailTests(TestCase):
         resultfile.touch()
         self.addCleanup(resultfile.unlink)
         # no assertLogs here: it takes the handlers away, and the mail handler with them
-        with locks.try_lock(f"pdfplot-lock-{task.id}"):
+        with locks.try_lock(views.PDF_PLOT_RENDER_LOCK):
             response = self.client.get(reverse("taskpdfplot", args=[task.id]))
 
         assert response.status_code == 503, response.status_code
