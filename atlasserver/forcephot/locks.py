@@ -3,7 +3,7 @@
 A lock is an advisory lock (flock) on a file named for it. The kernel grants it to one open file
 at a time, across processes and threads, and releases it when the holder closes the file or dies,
 so a holder killed mid-render leaves nothing to judge abandoned. The file cache's add() checks and
-then writes, so two workers could both take the last render slot, and the cache culls held entries.
+then writes, so two workers could both take the render lock, and the cache culls held entries.
 The lock files are never removed: a contender that opened a file before it was unlinked would hold
 a lock nobody else can see.
 """
